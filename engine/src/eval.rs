@@ -5,6 +5,8 @@ use crate::{
 
 const PHASE: [i32; 6] = [0, 1, 1, 2, 4, 0];
 pub(crate) const MATERIAL: [i32; 6] = [100, 320, 330, 500, 900, 0];
+const LIGHT: u64 = 0x55aa_55aa_55aa_55aa;
+const DARK: u64 = !LIGHT;
 
 mod pesto;
 
@@ -86,7 +88,12 @@ fn structure(pawns: u64, rooks: u64, own: u8, enemy: u8) -> i32 {
 
 fn passed_pawns(mut ours: u64, theirs: u64) -> i32 {
     // Both sides use a white-relative board. Spread enemy pawns over
-    // adjacent files and all ranks behind them.
+    // adjacent files and all ranks behind them, and ignore rear doubled pawns.
+    let mut behind = ours >> 8;
+    behind |= behind >> 8;
+    behind |= behind >> 16;
+    behind |= behind >> 32;
+    ours &= !behind;
     let mut blocked =
         theirs | ((theirs & 0xfefefefefefefefe) >> 1) | ((theirs & 0x7f7f7f7f7f7f7f7f) << 1);
     blocked >>= 8;
@@ -104,32 +111,60 @@ fn passed_pawns(mut ours: u64, theirs: u64) -> i32 {
 
 #[inline]
 pub fn evaluate(board: &Board) -> i32 {
+    let wp = board.pieces(Piece::WhitePawn).0;
+    let bp = board.pieces(Piece::BlackPawn).0;
+    let wn = board.pieces(Piece::WhiteKnight).0;
+    let bn = board.pieces(Piece::BlackKnight).0;
+    let wb = board.pieces(Piece::WhiteBishop).0;
+    let bb = board.pieces(Piece::BlackBishop).0;
+    let wr = board.pieces(Piece::WhiteRook).0;
+    let br = board.pieces(Piece::BlackRook).0;
+    let wq = board.pieces(Piece::WhiteQueen).0;
+    let bq = board.pieces(Piece::BlackQueen).0;
+
+    if (wp | bp | wr | br | wq | bq) == 0 {
+        let w_minor = (wn | wb).count_ones();
+        let b_minor = (bn | bb).count_ones();
+        let same_color_bishops = w_minor == 1
+            && b_minor == 1
+            && wn == 0
+            && bn == 0
+            && (wb & LIGHT != 0) == (bb & LIGHT != 0);
+        let knn_vs_k = (wb | bb) == 0
+            && ((wn.count_ones() == 2 && bn == 0) || (bn.count_ones() == 2 && wn == 0));
+        if w_minor + b_minor <= 1 || same_color_bishops || knn_vs_k {
+            return 0;
+        }
+    }
+
     let Accumulator {
         mg_score: mut mg,
         eg_score: mut eg,
         phase,
     } = board.eval;
     let phase = phase.min(24);
-    let pair = |p| {
-        let bishops = board.pieces(p).0;
-        i32::from(bishops & bishops.wrapping_sub(1) != 0)
-    };
-    let pairs = pair(Piece::WhiteBishop) - pair(Piece::BlackBishop);
+    let pair = |bishops: u64| i32::from((bishops & LIGHT != 0) && (bishops & DARK != 0));
+    let pairs = pair(wb) - pair(bb);
     mg += pairs * 25;
     eg += pairs * 35;
-    let w = board.pieces(Piece::WhitePawn).0;
-    let b = board.pieces(Piece::BlackPawn).0;
-    let passed = passed_pawns(w, b) - passed_pawns(b.swap_bytes(), w.swap_bytes());
+    let passed = passed_pawns(wp, bp) - passed_pawns(bp.swap_bytes(), wp.swap_bytes());
     mg += passed / 2;
     eg += passed;
-    let (wf, bf) = (files(w), files(b));
-    let score = (mg * phase + eg * (24 - phase)) / 24
-        + structure(w, board.pieces(Piece::WhiteRook).0, wf, bf)
-        - structure(b, board.pieces(Piece::BlackRook).0, bf, wf);
+    let (wf, bf) = (files(wp), files(bp));
+    let mut score = (mg * phase + eg * (24 - phase)) / 24 + structure(wp, wr, wf, bf)
+        - structure(bp, br, bf, wf);
+    if (wr | br | wq | bq | wn | bn) == 0
+        && wb.count_ones() == 1
+        && bb.count_ones() == 1
+        && (wb & LIGHT != 0) != (bb & LIGHT != 0)
+    {
+        score /= 2;
+    }
+    let tempo = (12 * phase + 6 * (24 - phase)) / 24;
     if board.side_to_move() == Color::White {
-        score
+        score + tempo
     } else {
-        -score
+        -score + tempo
     }
 }
 
@@ -213,10 +248,108 @@ mod tests {
 
     #[test]
     fn side_relative() {
-        let score = |fen| evaluate(&Board::from_fen(fen).unwrap());
-        assert_eq!(score(crate::board::START_FEN), 0);
+        let eval_fen = |fen: &str| evaluate(&Board::from_fen(fen).unwrap());
+        assert_eq!(eval_fen(crate::board::START_FEN), 12);
         let fen = "4k3/8/8/8/8/8/3Q4/4K3 w - - 0 1";
-        assert!(score(fen) > 800);
-        assert_eq!(score(fen), -score(&fen.replace(" w ", " b ")));
+        let tempo = (12 * 4 + 6 * 20) / 24;
+        assert!(eval_fen(fen) > 800);
+        assert_eq!(
+            eval_fen(fen) + eval_fen(&fen.replace(" w ", " b ")),
+            2 * tempo
+        );
+
+        // Mirror board vertically and swap piece colors & side to move.
+        let mirror = |f: &str| {
+            let parts: Vec<&str> = f.split_whitespace().collect();
+            let ranks: Vec<String> = parts[0]
+                .split('/')
+                .rev()
+                .map(|r| {
+                    r.chars()
+                        .map(|c| {
+                            if c.is_ascii_uppercase() {
+                                c.to_ascii_lowercase()
+                            } else {
+                                c.to_ascii_uppercase()
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            let side = if parts[1] == "w" { "b" } else { "w" };
+            format!("{} {side} - - 0 1", ranks.join("/"))
+        };
+        for sample in [
+            "r1bqkbnr/pppp1ppp/2n5/4p3/3PP3/5N2/PPP2PPP/RNBQKB1R w KQkq - 0 3",
+            "8/5pk1/6p1/4P3/5P2/8/6K1/8 w - - 0 1",
+            "4k3/4b3/8/4PP2/8/4B3/8/4K3 w - - 0 1",
+        ] {
+            let b_w = Board::from_fen(&sample.replace("KQkq", "-")).unwrap();
+            let b_b = Board::from_fen(&mirror(sample)).unwrap();
+            assert_eq!(
+                evaluate(&b_w),
+                evaluate(&b_b),
+                "symmetry failed for {sample}"
+            );
+        }
+    }
+
+    #[test]
+    fn insufficient_material_draws() {
+        for fen in [
+            "4k3/8/8/8/8/8/8/4K3 w - - 0 1",
+            "4k3/8/8/8/8/8/3B4/4K3 w - - 0 1",
+            "4k3/8/8/8/8/8/3N4/4K3 b - - 0 1",
+            "4k3/8/8/8/8/8/2NN4/4K3 w - - 0 1",
+            "4k3/8/8/8/8/8/2nn4/4K3 b - - 0 1",
+            // Both bishops on dark squares (a1=dark, c1=dark, c8=light, d8=dark).
+            "3bk3/8/8/8/8/8/8/2B1K3 w - - 0 1",
+        ] {
+            assert_eq!(evaluate(&Board::from_fen(fen).unwrap()), 0, "{fen}");
+        }
+        // KBBvK (opposite colors) is winning, not dead draw.
+        let kbb = evaluate(&Board::from_fen("4k3/8/8/8/8/8/2BB4/4K3 w - - 0 1").unwrap());
+        assert!(kbb > 600, "KBBvK={kbb}");
+        // Opposite-colored KBvKB returns tempo (not zeroed as insufficient).
+        let ocb = evaluate(&Board::from_fen("2b1k3/8/8/8/8/8/8/2B1K3 w - - 0 1").unwrap());
+        assert_ne!(ocb, 0);
+    }
+
+    #[test]
+    fn ocb_scaling_halves_score() {
+        // White has two extra pawns with opposite-colored bishops (c1=dark, f8=dark? No:
+        // c1=dark (2), f8=light (61), wait: (2+0)%2=0 dark, (5+7)%2=0 dark! Use c8=light (58): (2+7)%2=1 light).
+        let b_w = Board::from_fen("2b1k3/8/8/4PP2/8/8/8/2B1K3 w - - 0 1").unwrap();
+        let b_b = Board::from_fen("2b1k3/8/8/4PP2/8/8/8/2B1K3 b - - 0 1").unwrap();
+        let tempo = (12 * 2 + 6 * 22) / 24;
+        let scaled = evaluate(&b_w) - tempo;
+        assert_eq!(scaled, -(evaluate(&b_b) - tempo));
+        // Unscaled two passed pawns would exceed 280 cp; halved should stay well below 200 cp.
+        assert!(scaled > 50 && scaled < 200, "scaled={scaled}");
+        // Compare against same-color bishops (c1=dark, d8=dark): unscaled must be ~2x.
+        let same = Board::from_fen("3bk3/8/8/4PP2/8/8/8/2B1K3 w - - 0 1").unwrap();
+        let unscaled = evaluate(&same) - tempo;
+        assert!(
+            unscaled > scaled * 3 / 2,
+            "expected OCB {scaled} < same-color {unscaled}"
+        );
+    }
+
+    #[test]
+    fn doubled_passed_pawns_only_count_front() {
+        // White pawns on e4 (bit 28) and e5 (bit 36); only e5 (rank 5 -> 24) counts.
+        assert_eq!(passed_pawns((1 << 28) | (1 << 36), 0), 24);
+        assert_eq!(passed_pawns(1 << 36, 0), 24);
+    }
+
+    #[test]
+    fn same_color_bishop_pair_gets_no_pair_bonus() {
+        // c1 (dark) + e3 (dark) vs c1 (dark) + f3 (light).
+        // With extra pawn to keep out of dead-draw check.
+        let same = Board::from_fen("4k3/7p/8/8/8/4B3/7P/2B1K3 w - - 0 1").unwrap();
+        let pair = Board::from_fen("4k3/7p/8/8/8/5B2/7P/2B1K3 w - - 0 1").unwrap();
+        let diff = evaluate(&pair) - evaluate(&same);
+        // Pair bonus at phase=2 is (25*2 + 35*22)/24 = 34 cp (plus small PST delta).
+        assert!(diff >= 25, "expected bishop pair bonus, got diff={diff}");
     }
 }
