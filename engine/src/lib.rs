@@ -5,6 +5,7 @@ pub mod eval;
 pub mod movegen;
 pub mod perft;
 pub mod search;
+pub mod see;
 pub mod tt;
 pub mod types;
 pub mod uci;

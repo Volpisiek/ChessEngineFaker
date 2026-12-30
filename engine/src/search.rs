@@ -1,6 +1,7 @@
 use crate::{
     board::Board,
     eval::{MATERIAL, evaluate},
+    see,
     tt::{Bound, Table},
     types::{Kind, Move, Square},
 };
@@ -78,6 +79,8 @@ struct Search<'a> {
     path: [u64; MAX_PLY],
     tt: &'a mut Table,
     killers: [[Move; 2]; MAX_PLY],
+    counters: [[Move; 64]; 12],
+    previous: [Option<(usize, usize)>; MAX_PLY],
     quiet_history: [[[i16; 64]; 64]; 2],
     in_null: bool,
     unstable: bool,
@@ -116,7 +119,8 @@ impl Search<'_> {
             } else {
                 0
             };
-            return 50_000 + victim * 100 - attacker * 10 + promo * 125;
+            let base = if see::losing(b, m) { -50_000 } else { 50_000 };
+            return base + victim * 100 - attacker * 10 + promo * 125;
         }
         let [first, second] = self.killers[ply];
         if m == first {
@@ -124,6 +128,11 @@ impl Search<'_> {
         }
         if m == second {
             return 40_000;
+        }
+        if let Some((piece, to)) = self.previous[ply]
+            && self.counters[piece][to] == m
+        {
+            return 39_999;
         }
         self.quiet_history[b.side_to_move() as usize][m.from().index()][m.to().index()] as i32
     }
@@ -134,6 +143,9 @@ impl Search<'_> {
             *killers = [m, killers[0]];
         }
         self.update_history(b, m, depth, 16);
+        if let Some((piece, to)) = self.previous[ply] {
+            self.counters[piece][to] = m;
+        }
     }
 
     fn update_history(&mut self, b: &Board, m: Move, depth: u8, scale: i32) {
@@ -219,6 +231,8 @@ impl Search<'_> {
             return Some(0);
         }
         let entry = self.tt.probe(key);
+        // Internal iterative reduction when no hash move can guide the search.
+        let depth = depth - u8::from(depth >= 4 && entry.is_none());
         // Search PV nodes explicitly to reconstruct the line. Avoid reusing
         // bounds close to a fifty-move draw where the clock affects the result.
         if !pv_node
@@ -287,6 +301,7 @@ impl Search<'_> {
             && (safe_push || first_legal(b, list.as_slice()).is_some())
         {
             let ep = b.make_null();
+            self.previous[ply + 1] = None;
             self.in_null = true;
             let result = self.negamax(b, depth - 3, ply + 1, -beta, 1 - beta, &mut child);
             self.in_null = false;
@@ -320,6 +335,8 @@ impl Search<'_> {
         let mut legal = 0;
         let mut tried = [EMPTY; 32];
         let mut tried_count = 0;
+        let mut quiet_count = 0;
+        let lmp_limit = 3 + usize::from(depth).pow(2);
         for i in 0..n {
             if i >= score_from {
                 if i == score_from {
@@ -338,6 +355,23 @@ impl Search<'_> {
             }
             let m = moves[i];
             let is_quiet = !tactical(m);
+            // The TT move bypasses scoring. Never filter check evasions.
+            if quiet
+                && m.flags() & Move::CAPTURE != 0
+                && (if i < score_from {
+                    see::losing(b, m)
+                } else {
+                    scores[i] < 0
+                })
+            {
+                continue;
+            }
+            let lmp = prune
+                && (1..=3).contains(&depth)
+                && is_quiet
+                && quiet_count >= lmp_limit
+                && m.flags() != Move::CASTLE
+                && !self.killers[ply].contains(&m);
             let futility = prune
                 && legal > 0
                 && (1..=2).contains(&depth)
@@ -360,11 +394,13 @@ impl Search<'_> {
             let Some(undo) = b.make_generated(m) else {
                 continue;
             };
-            if (futility || delta) && !b.in_check(us.other()) {
+            if (lmp || futility || delta) && !b.in_check(us.other()) {
                 b.unmake_move(m, undo);
                 continue;
             }
             legal += 1;
+            quiet_count += usize::from(is_quiet);
+            self.previous[ply + 1] = Some((b.piece_at(m.to()) as usize, m.to().index()));
             let next = depth.saturating_sub(1);
             let reduce = depth >= 3
                 && ply != 0
@@ -460,6 +496,8 @@ pub fn search(
         path: [0; MAX_PLY],
         tt,
         killers: [[EMPTY; 2]; MAX_PLY],
+        counters: [[EMPTY; 64]; 12],
+        previous: [None; MAX_PLY],
         quiet_history: [[[0; 64]; 64]; 2],
         in_null: false,
         unstable: false,

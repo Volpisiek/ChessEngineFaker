@@ -25,6 +25,7 @@ static KEYS: [u64; EP + 8] = {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Board {
+    // place/remove/relocate keep both PeSTO scores and the unclamped phase reversible.
     pub(crate) eval: crate::eval::Accumulator,
     pieces: [Bitboard; 12],
     occupancy: [Bitboard; 3], // white, black, combined
