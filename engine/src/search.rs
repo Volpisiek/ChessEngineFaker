@@ -235,10 +235,175 @@ impl Search<'_> {
         self.limits.hard.is_some_and(|t| self.start.elapsed() >= t)
     }
 
+    #[inline]
+    fn tactical_priority(b: &Board, m: Move) -> i32 {
+        let victim = if m.flags() == Move::EP {
+            1
+        } else if m.flags() & Move::CAPTURE != 0 {
+            1 + b.piece_at(m.to()) as i32 % 6
+        } else {
+            0
+        };
+        let attacker = b.piece_at(m.from()) as i32 % 6;
+        let promo = if m.is_promotion() {
+            1 + (m.flags() & 3) as i32
+        } else {
+            0
+        };
+        50_000 + victim * 100 - attacker * 10 + promo * 125
+    }
+
+    /// Dedicated quiescence search without Line/tried buffers or stalemate fallback movegen.
+    fn qsearch(
+        &mut self,
+        b: &mut Board,
+        ply: usize,
+        mut alpha: i32,
+        beta: i32,
+        plies_from_null: usize,
+    ) -> Option<i32> {
+        if self.interrupted() {
+            return None;
+        }
+        self.nodes += 1;
+        let check = b.in_check(b.side_to_move());
+        self.draw_path[ply] = false;
+        let mate = -MATE_SCORE + ply as i32;
+        self.path[ply] = b.repetition_key();
+        if ply > 0 && (b.halfmove() >= 100 || self.repeated(ply, b.halfmove(), plies_from_null)) {
+            if check {
+                let moves = b.generate_moves();
+                if first_legal(b, moves.as_slice()).is_none() {
+                    return Some(mate);
+                }
+            }
+            self.draw_path[ply] = true;
+            return Some(0);
+        }
+        if ply >= MAX_PLY - 1 {
+            return Some(if check { 0 } else { evaluate(b) });
+        }
+        let key = b.hash();
+        let entry = self.tt.probe(key);
+        if b.halfmove() < 100
+            && let Some(score) = entry.and_then(|e| e.cutoff(0, ply, alpha, beta))
+        {
+            return Some(score);
+        }
+        let us = b.side_to_move();
+        let non_pawns = b.occupancy(us).0
+            & !(b.pieces(us.piece(Kind::Pawn)).0 | b.pieces(us.piece(Kind::King)).0);
+        let static_eval = if check { -INF } else { evaluate(b) };
+        let mut best = static_eval;
+        if !check {
+            if best >= beta {
+                return Some(best);
+            }
+            alpha = alpha.max(best);
+        }
+        let mut list = if check {
+            b.generate_moves()
+        } else {
+            b.generate_tactical()
+        };
+        let moves = list.as_mut_slice();
+        let n = moves.len();
+        if n == 0 {
+            return Some(if check { mate } else { best });
+        }
+        let hint = entry.map(|e| e.best).filter(|&m| m != Move::EMPTY);
+        let tt_first = hint.and_then(|m| moves[..n].iter().position(|&x| x == m));
+        if let Some(i) = tt_first {
+            moves.swap(0, i);
+        }
+        let score_from = usize::from(tt_first.is_some());
+        let mut scores = [0i32; 256];
+        let mut scored = false;
+        let mut legal = 0;
+        for i in 0..n {
+            if i >= score_from {
+                if !scored {
+                    for j in i..n {
+                        scores[j] = if check {
+                            self.priority(b, moves[j], ply)
+                        } else {
+                            Self::tactical_priority(b, moves[j])
+                        };
+                    }
+                    scored = true;
+                }
+                let mut top = i;
+                for j in i + 1..n {
+                    if scores[j] > scores[top] {
+                        top = j;
+                    }
+                }
+                scores.swap(i, top);
+                moves.swap(i, top);
+            }
+            let m = moves[i];
+            if !check && m.flags() & Move::CAPTURE != 0 && !m.is_promotion() {
+                if i < score_from {
+                    if see::losing(b, m) {
+                        continue;
+                    }
+                } else {
+                    let attacker = b.piece_at(m.from()) as usize % 6;
+                    let victim = if m.flags() == Move::EP {
+                        0
+                    } else {
+                        b.piece_at(m.to()) as usize % 6
+                    };
+                    if (attacker > victim || !(8..56).contains(&m.to().index()))
+                        && see::losing(b, m)
+                    {
+                        continue;
+                    }
+                }
+            }
+            let delta = !check
+                && !m.is_promotion()
+                && non_pawns != 0
+                && alpha.abs() < MATE_BOUND
+                && static_eval
+                    + 200
+                    + if m.flags() == Move::EP {
+                        100
+                    } else {
+                        [100, 340, 365, 500, 1025, 0][b.piece_at(m.to()) as usize % 6]
+                    }
+                    < alpha;
+            let Some(undo) = b.make_generated(m) else {
+                continue;
+            };
+            if delta && !b.in_check(us.other()) {
+                b.unmake_move(m, undo);
+                continue;
+            }
+            legal += 1;
+            self.previous[ply + 1] = Some((b.piece_at(m.to()) as usize, m.to().index()));
+            let result = self.qsearch(b, ply + 1, -beta, -alpha, plies_from_null.saturating_add(1));
+            b.unmake_move(m, undo);
+            let score = -result?;
+            self.draw_path[ply] |= self.draw_path[ply + 1];
+            if score > best {
+                best = score;
+                alpha = alpha.max(score);
+                if alpha >= beta {
+                    break;
+                }
+            }
+        }
+        if check && legal == 0 {
+            return Some(mate);
+        }
+        Some(best)
+    }
+
     // Depth zero enters quiescence. In check all evasions must be searched.
     // None propagates cancellation only after the parent has undone the move.
     #[allow(clippy::too_many_arguments)]
-    fn negamax(
+    fn negamax<const PV: bool>(
         &mut self,
         b: &mut Board,
         depth: u8,
@@ -252,9 +417,17 @@ impl Search<'_> {
         if self.interrupted() {
             return None;
         }
-        self.nodes += 1;
-        pv.len = 0;
         let check = b.in_check(b.side_to_move());
+        if depth == 0 && !check {
+            if PV {
+                pv.len = 0;
+            }
+            return self.qsearch(b, ply, alpha, beta, plies_from_null);
+        }
+        self.nodes += 1;
+        if PV {
+            pv.len = 0;
+        }
         self.draw_path[ply] = false;
         // Limit consecutive extensions, including checking cycles.
         let extend =
@@ -264,7 +437,6 @@ impl Search<'_> {
         self.path[ply] = b.repetition_key();
         let original_alpha = alpha;
         let key = b.hash();
-        let pv_node = beta - alpha > 1;
         if ply > 0 && (b.halfmove() >= 100 || self.repeated(ply, b.halfmove(), plies_from_null)) {
             if check {
                 let moves = b.generate_moves();
@@ -281,7 +453,7 @@ impl Search<'_> {
             depth - u8::from(depth >= 4 && entry.is_none_or(|e| e.best == Move::EMPTY) && !check);
         // Search PV nodes explicitly to reconstruct the line. Avoid reusing
         // bounds close to a fifty-move draw where the clock affects the result.
-        if !pv_node
+        if !PV
             && b.halfmove() + u32::from(depth) < 100
             && let Some(score) = entry.and_then(|e| e.cutoff(depth, ply, alpha, beta))
         {
@@ -290,8 +462,8 @@ impl Search<'_> {
         let us = b.side_to_move();
         let non_pawns = b.occupancy(us).0
             & !(b.pieces(us.piece(Kind::Pawn)).0 | b.pieces(us.piece(Kind::King)).0);
-        let quiet = depth == 0 && !check;
         let mut best = -INF;
+        let mut best_move = Move::EMPTY;
         if ply == MAX_PLY - 1 {
             let moves = b.generate_moves();
             if first_legal(b, moves.as_slice()).is_none() {
@@ -299,44 +471,13 @@ impl Search<'_> {
             }
             return Some(if check { 0 } else { evaluate(b) });
         }
-        let prune =
-            !pv_node && !check && non_pawns != 0 && beta.abs() < MATE_BOUND && b.halfmove() < 90;
-        let static_eval = if quiet || prune { evaluate(b) } else { 0 };
-        let safe_push = (quiet || (prune && static_eval >= beta)) && b.safe_pawn_push();
-        if quiet && safe_push && static_eval >= beta {
-            return Some(static_eval);
-        }
-        let reverse_futility =
-            prune && (1..=3).contains(&depth) && static_eval - 95 * i32::from(depth) >= beta;
-        if reverse_futility && safe_push {
+        let prune = !PV && !check && non_pawns != 0 && beta.abs() < MATE_BOUND && b.halfmove() < 90;
+        let static_eval = if prune { evaluate(b) } else { 0 };
+        // Reverse futility pruning before generating moves.
+        if prune && (1..=3).contains(&depth) && static_eval - 95 * i32::from(depth) >= beta {
             return Some(beta);
         }
-        let mut list = if quiet {
-            b.generate_tactical()
-        } else {
-            b.generate_moves()
-        };
-        if quiet {
-            if !safe_push && first_legal(b, list.as_slice()).is_none() {
-                let all = b.generate_moves();
-                return Some(if first_legal(b, all.as_slice()).is_none() {
-                    0
-                } else {
-                    static_eval
-                });
-            }
-            best = static_eval;
-            if best >= beta {
-                return Some(best);
-            }
-            alpha = alpha.max(best);
-        }
-        // Reverse futility only with a legal move, away from mate and zugzwang.
-        if reverse_futility && first_legal(b, list.as_slice()).is_some() {
-            return Some(beta);
-        }
-        let mut child = Line::NEW;
-        // R = 2. A pass cannot be used to escape check or prove a mate.
+        // Null-move pruning before generating moves. Never in check.
         if depth >= 3
             && prune
             && (non_pawns.count_ones() >= 2
@@ -345,11 +486,11 @@ impl Search<'_> {
                     != 0)
             && allow_null
             && static_eval >= beta
-            && (safe_push || first_legal(b, list.as_slice()).is_some())
         {
             let ep = b.make_null();
             self.previous[ply + 1] = None;
-            let result = self.negamax(b, depth - 3, ply + 1, -beta, 1 - beta, false, 0, &mut child);
+            let result =
+                self.negamax::<false>(b, depth - 3, ply + 1, -beta, 1 - beta, false, 0, pv);
             b.unmake_null(ep);
             let null_score = -result?;
             self.draw_path[ply] |= self.draw_path[ply + 1];
@@ -357,12 +498,10 @@ impl Search<'_> {
                 return Some(beta);
             }
         }
+        let mut list = b.generate_moves();
         let hint = entry.map(|e| e.best).filter(|&m| m != Move::EMPTY);
         let moves = list.as_mut_slice();
         let n = moves.len();
-        if n == 0 && quiet {
-            return Some(best);
-        }
         // A TT cutoff often makes scoring the other moves unnecessary.
         let tt_first = hint.and_then(|m| moves[..n].iter().position(|&x| x == m));
         if let Some(i) = tt_first {
@@ -377,6 +516,7 @@ impl Search<'_> {
         let mut tried_count = 0;
         let mut quiet_count = 0;
         let lmp_limit = 3 + usize::from(depth).pow(2);
+        let mut child = Line::NEW;
         for i in 0..n {
             let m = loop {
                 if i >= score_from {
@@ -410,10 +550,6 @@ impl Search<'_> {
                     if (attacker > victim || !(8..56).contains(&cand.to().index()))
                         && see::losing(b, cand)
                     {
-                        if quiet {
-                            scores[i] = -100_000;
-                            break cand;
-                        }
                         scores[i] -= 100_000;
                         continue;
                     }
@@ -421,19 +557,6 @@ impl Search<'_> {
                 break cand;
             };
             let is_quiet = !tactical(m);
-            // The TT move bypasses scoring. Never filter check evasions.
-            if quiet
-                && m.flags() & Move::CAPTURE != 0
-                && !m.is_promotion()
-                && (if i < score_from {
-                    see::losing(b, m)
-                } else {
-                    scores[i] < 0
-                })
-            {
-                pruned = true;
-                continue;
-            }
             let lmp = prune
                 && (1..=3).contains(&depth)
                 && is_quiet
@@ -447,22 +570,10 @@ impl Search<'_> {
                 && m.flags() != Move::CASTLE
                 && b.piece_at(m.from()) != us.piece(Kind::Pawn)
                 && static_eval + 110 * i32::from(depth) <= alpha;
-            let delta = quiet
-                && !m.is_promotion()
-                && non_pawns != 0
-                && alpha.abs() < MATE_BOUND
-                && static_eval
-                    + 200
-                    + if m.flags() == Move::EP {
-                        100
-                    } else {
-                        [100, 340, 365, 500, 1025, 0][b.piece_at(m.to()) as usize % 6]
-                    }
-                    < alpha;
             let Some(undo) = b.make_generated(m) else {
                 continue;
             };
-            if (lmp || futility || delta) && !b.in_check(us.other()) {
+            if (lmp || futility) && !b.in_check(us.other()) {
                 b.unmake_move(m, undo);
                 pruned = true;
                 continue;
@@ -474,7 +585,7 @@ impl Search<'_> {
             let next_null = plies_from_null.saturating_add(1);
             let reduce = depth >= 3
                 && ply != 0
-                && (!pv_node || depth >= 5)
+                && (!PV || depth >= 5)
                 && alpha.abs() < MATE_BOUND
                 && legal >= 4
                 && !check
@@ -486,7 +597,7 @@ impl Search<'_> {
             // Keep cancellation inside the closure until the board is restored.
             let result = (|| {
                 if legal == 1 || depth == 0 {
-                    return Some(-self.negamax(
+                    return Some(-self.negamax::<PV>(
                         b,
                         next,
                         ply + 1,
@@ -497,12 +608,12 @@ impl Search<'_> {
                         &mut child,
                     )?);
                 }
-                let reduction = if reduce && !pv_node && depth >= 5 && legal >= 9 {
+                let reduction = if reduce && !PV && depth >= 5 && legal >= 9 {
                     2
                 } else {
                     u8::from(reduce)
                 };
-                let mut score = -self.negamax(
+                let mut score = -self.negamax::<false>(
                     b,
                     next - reduction,
                     ply + 1,
@@ -513,7 +624,7 @@ impl Search<'_> {
                     &mut child,
                 )?;
                 if reduce && score > alpha {
-                    score = -self.negamax(
+                    score = -self.negamax::<false>(
                         b,
                         next,
                         ply + 1,
@@ -524,8 +635,8 @@ impl Search<'_> {
                         &mut child,
                     )?;
                 }
-                if score > alpha && pv_node {
-                    score = -self.negamax(
+                if score > alpha && PV {
+                    score = -self.negamax::<true>(
                         b,
                         next,
                         ply + 1,
@@ -544,7 +655,10 @@ impl Search<'_> {
             self.draw_path[ply] |= self.draw_path[ply + 1];
             if score > best {
                 best = score;
-                pv.prepend(m, &child);
+                best_move = m;
+                if PV {
+                    pv.prepend(m, &child);
+                }
                 alpha = alpha.max(score);
                 if alpha >= beta {
                     if depth > 0 && !tactical(m) {
@@ -579,10 +693,8 @@ impl Search<'_> {
             };
             let tt_move = if bound == Bound::UpperBound {
                 Move::EMPTY
-            } else if pv.len > 0 {
-                pv.moves[0]
             } else {
-                Move::EMPTY
+                best_move
             };
             if bound == Bound::UpperBound || tt_move != Move::EMPTY {
                 self.tt.store(key, tt_move, final_score, depth, bound, ply);
@@ -669,7 +781,7 @@ fn search_worker(
             let alpha = (previous - radius).max(-INF);
             let beta = (previous + radius).min(INF);
             let Some(value) =
-                ctx.negamax(board, depth, 0, alpha, beta, true, usize::MAX, &mut line)
+                ctx.negamax::<true>(board, depth, 0, alpha, beta, true, usize::MAX, &mut line)
             else {
                 break 'iteration;
             };
@@ -1004,7 +1116,42 @@ mod tests {
             draw_path: [false; MAX_PLY],
             poll_mask: 63,
         };
-        let _ = ctx.negamax(&mut b, 0, 1, -1000, 1000, true, usize::MAX, &mut line);
+        let _ = ctx.negamax::<true>(&mut b, 0, 1, -1000, 1000, true, usize::MAX, &mut line);
         assert!(tt.probe(b.hash()).is_none());
+    }
+
+    #[test]
+    fn stalemate_at_depth_1_and_qsearch_tactics() {
+        let mut stale = Board::from_fen("k7/8/1QK5/8/8/8/8/8 b - - 0 1").unwrap();
+        let tt = Table::new(1);
+        let mut score = -1;
+        search(
+            &mut stale,
+            &[],
+            &tt,
+            Limits {
+                depth: Some(1),
+                ..Limits::default()
+            },
+            &AtomicBool::new(false),
+            |i| score = i.score,
+        );
+        assert_eq!(score, 0);
+
+        let mut promo = Board::from_fen("1r2k3/P7/8/8/8/8/8/4K3 w - - 0 1").unwrap();
+        let mut p_score = 0;
+        let best = search(
+            &mut promo,
+            &[],
+            &tt,
+            Limits {
+                depth: Some(2),
+                ..Limits::default()
+            },
+            &AtomicBool::new(false),
+            |i| p_score = i.score,
+        )
+        .unwrap();
+        assert!(best.is_promotion() && p_score > 700, "{best} {p_score}");
     }
 }

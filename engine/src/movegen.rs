@@ -54,26 +54,6 @@ impl Board {
         self.generate::<true>()
     }
 
-    // Outside check a pawn off both king rays can safely advance. This
-    // proves non-stalemate without building quiet moves at most leaves.
-    pub(crate) fn safe_pawn_push(&self) -> bool {
-        let us = self.side_to_move();
-        let occ = self.occupied().0;
-        let mut pawns = self.pieces(us.piece(Pawn)).0;
-        pawns &= if us == Color::White {
-            (!occ) >> 8
-        } else {
-            (!occ) << 8
-        };
-        if pawns == 0 {
-            return false;
-        }
-        let Some(k) = self.pieces(us.piece(King)).lsb() else {
-            return false;
-        };
-        pawns & !(attacks::rook(k, occ) | attacks::bishop(k, occ)) != 0
-    }
-
     fn generate<const TACTICAL: bool>(&self) -> MoveList {
         let mut moves = MoveList::default();
         let us = self.side_to_move();
