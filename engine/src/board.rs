@@ -1,4 +1,4 @@
-use crate::types::{Bitboard, Color, Piece, Square};
+use crate::types::{Bitboard, Color, Kind, Move, Piece, Square};
 use std::fmt::{self, Write};
 
 pub const START_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
@@ -23,7 +23,7 @@ static KEYS: [u64; EP + 8] = {
     keys
 };
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Board {
     pieces: [Bitboard; 12],
     occupancy: [Bitboard; 3], // white, black, combined
@@ -218,6 +218,176 @@ impl Board {
         }
         write!(fen, " {} {}", self.halfmove, self.fullmove).unwrap();
         fen
+    }
+}
+
+const RIGHTS_MASK: [u8; 64] = {
+    let mut m = [15; 64];
+    m[0] = 13;
+    m[4] = 12;
+    m[7] = 14;
+    m[56] = 7;
+    m[60] = 3;
+    m[63] = 11;
+    m
+};
+
+#[derive(Debug)]
+pub struct UndoInfo {
+    hash: u64,
+    halfmove: u32,
+    fullmove: u32,
+    castling: u8,
+    en_passant: Option<Square>,
+    captured: Piece,
+}
+
+fn castle_rook(to: Square) -> (Square, Square) {
+    let dst = to.index() as u8;
+    if to.file() == 6 {
+        (Square::new(dst + 1), Square::new(dst - 1))
+    } else {
+        (Square::new(dst - 2), Square::new(dst + 1))
+    }
+}
+
+fn captured_square(m: Move) -> Square {
+    if m.flags() == Move::EP {
+        Square::new(m.to().index() as u8 ^ 8)
+    } else {
+        m.to()
+    }
+}
+
+impl Board {
+    fn remove(&mut self, sq: Square, piece: Piece) {
+        let p = piece as usize;
+        let bit = 1u64 << sq.index();
+        self.mailbox[sq.index()] = Piece::Empty;
+        self.pieces[p].0 ^= bit;
+        self.occupancy[p / 6].0 ^= bit;
+        self.occupancy[2].0 ^= bit;
+        self.hash ^= KEYS[p * 64 + sq.index()];
+    }
+
+    #[inline]
+    fn relocate(&mut self, from: Square, to: Square, piece: Piece) {
+        let p = piece as usize;
+        let bits = (1u64 << from.index()) | (1u64 << to.index());
+        self.mailbox[from.index()] = Piece::Empty;
+        self.mailbox[to.index()] = piece;
+        self.pieces[p].0 ^= bits;
+        self.occupancy[p / 6].0 ^= bits;
+        self.occupancy[2].0 ^= bits;
+        self.hash ^= KEYS[p * 64 + from.index()] ^ KEYS[p * 64 + to.index()];
+    }
+
+    /// Validate arbitrary packed input. Tree walkers already have a generated list.
+    pub fn make_move(&mut self, m: Move) -> Option<UndoInfo> {
+        if !self.generate_moves().as_slice().contains(&m) {
+            return None;
+        }
+        self.make_generated(m)
+    }
+
+    /// Only for a pseudo-legal move generated in this exact position.
+    #[inline]
+    pub(crate) fn make_generated(&mut self, m: Move) -> Option<UndoInfo> {
+        let (from, to) = (m.from(), m.to());
+        let us = self.side;
+        let moving = self.piece_at(from);
+        let target = captured_square(m);
+        let captured = self.piece_at(target);
+        let undo = UndoInfo {
+            hash: self.hash,
+            halfmove: self.halfmove,
+            fullmove: self.fullmove,
+            castling: self.castling,
+            en_passant: self.en_passant,
+            captured,
+        };
+
+        if captured != Piece::Empty {
+            self.remove(target, captured);
+        }
+        if m.is_promotion() {
+            self.remove(from, moving);
+            let promoted = Piece::ALL[us as usize * 6 + 1 + (m.flags() & 3) as usize];
+            self.place(to, promoted);
+        } else {
+            self.relocate(from, to, moving);
+            if m.flags() == Move::CASTLE {
+                let (a, b) = castle_rook(to);
+                self.relocate(a, b, us.piece(Kind::Rook));
+            }
+        }
+
+        self.castling &= RIGHTS_MASK[from.index()] & RIGHTS_MASK[to.index()];
+        self.hash ^= KEYS[SIDE]
+            ^ KEYS[RIGHTS + undo.castling as usize]
+            ^ KEYS[RIGHTS + self.castling as usize];
+        if let Some(ep) = self.en_passant.take() {
+            self.hash ^= KEYS[EP + ep.file() as usize];
+        }
+        if m.flags() == Move::DOUBLE {
+            self.en_passant = Some(Square::new(to.index() as u8 ^ 8));
+            self.hash ^= KEYS[EP + to.file() as usize];
+        }
+        self.halfmove = if moving == us.piece(Kind::Pawn) || captured != Piece::Empty {
+            0
+        } else {
+            self.halfmove.saturating_add(1)
+        };
+        self.fullmove = self.fullmove.saturating_add(us as u32);
+        self.side = us.other();
+        debug_assert_eq!(self.hash, self.recomputed_hash());
+        if self.in_check(us) {
+            self.unmake_move(m, undo);
+            return None;
+        }
+        Some(undo)
+    }
+
+    /// Undo the most recent successful move using its matching record.
+    #[inline]
+    pub fn unmake_move(&mut self, m: Move, undo: UndoInfo) {
+        self.side = self.side.other();
+        let (from, to) = (m.from(), m.to());
+        let moved = self.piece_at(to);
+        if m.is_promotion() {
+            self.remove(to, moved);
+            self.place(from, self.side.piece(Kind::Pawn));
+        } else {
+            self.relocate(to, from, moved);
+            if m.flags() == Move::CASTLE {
+                let (a, b) = castle_rook(to);
+                self.relocate(b, a, self.side.piece(Kind::Rook));
+            }
+        }
+        if undo.captured != Piece::Empty {
+            self.place(captured_square(m), undo.captured);
+        }
+        self.castling = undo.castling;
+        self.en_passant = undo.en_passant;
+        self.halfmove = undo.halfmove;
+        self.fullmove = undo.fullmove;
+        self.hash = undo.hash;
+    }
+
+    pub fn recomputed_hash(&self) -> u64 {
+        let mut hash = KEYS[RIGHTS + self.castling as usize];
+        if self.side == Color::Black {
+            hash ^= KEYS[SIDE];
+        }
+        if let Some(ep) = self.en_passant {
+            hash ^= KEYS[EP + ep.file() as usize];
+        }
+        for (i, &p) in self.mailbox.iter().enumerate() {
+            if p != Piece::Empty {
+                hash ^= KEYS[p as usize * 64 + i];
+            }
+        }
+        hash
     }
 }
 

@@ -32,6 +32,18 @@ impl fmt::Display for Square {
 pub struct Move(u16);
 
 impl Move {
+    pub const QUIET: u8 = 0;
+    pub const DOUBLE: u8 = 1;
+    pub const CASTLE: u8 = 2;
+    pub const CAPTURE: u8 = 4;
+    pub const EP: u8 = 5;
+    // Bits 0..1 select knight, bishop, rook or queen. Bit 2 marks a capture.
+    pub const PROMOTION: u8 = 8;
+
+    pub const fn is_promotion(self) -> bool {
+        self.flags() & Self::PROMOTION != 0
+    }
+
     pub const fn new(from: Square, to: Square, flags: u8) -> Self {
         assert!(flags < 16);
         Self(from.0 as u16 | (to.0 as u16) << 6 | (flags as u16) << 12)
@@ -47,6 +59,16 @@ impl Move {
 
     pub const fn flags(self) -> u8 {
         (self.0 >> 12) as u8
+    }
+}
+
+impl fmt::Display for Move {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}{}", self.from(), self.to())?;
+        if self.is_promotion() {
+            write!(f, "{}", char::from(b"nbrq"[(self.flags() & 3) as usize]))?;
+        }
+        Ok(())
     }
 }
 
@@ -79,6 +101,29 @@ impl Bitboard {
 pub enum Color {
     White,
     Black,
+}
+
+impl Color {
+    pub const fn other(self) -> Self {
+        match self {
+            Self::White => Self::Black,
+            Self::Black => Self::White,
+        }
+    }
+    pub const fn piece(self, kind: Kind) -> Piece {
+        Piece::ALL[self as usize * 6 + kind as usize]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Kind {
+    Pawn,
+    Knight,
+    Bishop,
+    Rook,
+    Queen,
+    King,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
