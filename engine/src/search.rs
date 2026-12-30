@@ -1230,7 +1230,7 @@ fn search_worker(
     let mut best = first_legal(board, root.as_slice());
     let mut previous: i32 = 0;
     let max_depth = limits.depth.unwrap_or(127).clamp(1, 127);
-    let base_radius = 24 + (thread_id % 3) as i32 * 10;
+    let base_delta = 18 + (thread_id % 3) as i32 * 8;
     'iteration: for depth in 1..=max_depth {
         if thread_id > 0
             && depth >= 2
@@ -1242,10 +1242,11 @@ fn search_worker(
         let started = ctx.start.elapsed();
         let mut line = Line::NEW;
         ctx.root_depth = depth;
-        let mut radius = if depth >= 5 && previous.abs() < MATE_BOUND {
-            base_radius
+        let mut delta = base_delta;
+        let (mut alpha, mut beta) = if depth >= 5 && previous.abs() < MATE_BOUND {
+            ((previous - delta).max(-INF), (previous + delta).min(INF))
         } else {
-            2 * INF
+            (-INF, INF)
         };
         let score = loop {
             if stop.load(Ordering::Relaxed)
@@ -1263,8 +1264,6 @@ fn search_worker(
             {
                 break 'iteration;
             }
-            let alpha = (previous - radius).max(-INF);
-            let beta = (previous + radius).min(INF);
             let root_check = board.in_check(board.side_to_move());
             let Some(value) = ctx.negamax::<true>(
                 board,
@@ -1280,10 +1279,19 @@ fn search_worker(
             ) else {
                 break 'iteration;
             };
-            if value > alpha && value < beta {
+            if (value > alpha && value < beta) || (alpha <= -INF && beta >= INF) {
                 break value;
             }
-            radius = if radius >= 96 { 2 * INF } else { radius * 2 };
+            if delta >= 400 {
+                alpha = -INF;
+                beta = INF;
+            } else if value <= alpha {
+                beta = (alpha + beta) / 2;
+                alpha = (value - delta).max(-INF);
+            } else {
+                beta = (value + delta).min(INF);
+            }
+            delta += delta / 2;
         };
         let prev_score = previous;
         previous = score;
