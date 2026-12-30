@@ -25,7 +25,7 @@ fn handshake_and_interrupt() {
     let out = session(
         "uci\nsetoption name OwnBook value false\nucinewgame\nposition startpos\ngo infinite\nisready\nstop\nquit\n",
     );
-    assert!(out.contains("id name ChessEngineFaker 1.1.0"));
+    assert!(out.contains("id name ChessEngineFaker 1.2.0"));
     assert!(out.contains("id author "));
     assert!(out.contains("option name Hash type spin default 64"));
     assert!(out.contains("uciok"));
