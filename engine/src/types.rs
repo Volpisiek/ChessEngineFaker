@@ -39,6 +39,15 @@ impl Move {
     pub const EP: u8 = 5;
     // Bits 0..1 select knight, bishop, rook or queen. Bit 2 marks a capture.
     pub const PROMOTION: u8 = 8;
+    pub const EMPTY: Self = Self(0);
+
+    pub const fn raw(self) -> u16 {
+        self.0
+    }
+
+    pub const fn from_raw(raw: u16) -> Self {
+        Self(raw)
+    }
 
     pub const fn is_promotion(self) -> bool {
         self.flags() & Self::PROMOTION != 0
