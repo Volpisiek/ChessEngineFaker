@@ -117,7 +117,7 @@ impl Book {
     }
 
     pub fn discover() -> Option<Self> {
-        const PATH: &str = "books/book.bin";
+        const PATH: &str = "books/book_v102.bin";
         if let Ok(book) = Self::load(PATH) {
             return Some(book);
         }

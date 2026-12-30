@@ -150,6 +150,14 @@ mod tests {
             let mut board = Board::from_fen(fen).unwrap();
             let original = board.clone();
             let mut count = 0;
+            let all = board.generate_moves();
+            let tactical = board.generate_tactical();
+            assert!(
+                all.as_slice()
+                    .iter()
+                    .filter(|m| m.is_promotion() || m.flags() & Move::CAPTURE != 0)
+                    .eq(tactical.as_slice())
+            );
             for &m in board.generate_moves().as_slice() {
                 if let Some(undo) = board.make_move(m) {
                     count += 1;

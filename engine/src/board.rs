@@ -25,6 +25,7 @@ static KEYS: [u64; EP + 8] = {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Board {
+    pub(crate) eval: crate::eval::Accumulator,
     pieces: [Bitboard; 12],
     occupancy: [Bitboard; 3], // white, black, combined
     mailbox: [Piece; 64],
@@ -75,6 +76,7 @@ impl Board {
     fn place(&mut self, sq: Square, piece: Piece) {
         let p = piece as usize;
         let bit = 1u64 << sq.index();
+        self.eval.update(piece, sq, 1);
         self.mailbox[sq.index()] = piece;
         self.pieces[p].0 |= bit;
         self.occupancy[p / 6].0 |= bit;
@@ -132,6 +134,7 @@ impl Board {
             hash ^= KEYS[EP + sq.file() as usize];
         }
         let mut board = Self {
+            eval: Default::default(),
             pieces: [Bitboard(0); 12],
             occupancy: [Bitboard(0); 3],
             mailbox: [Piece::Empty; 64],
@@ -263,6 +266,7 @@ impl Board {
     fn remove(&mut self, sq: Square, piece: Piece) {
         let p = piece as usize;
         let bit = 1u64 << sq.index();
+        self.eval.update(piece, sq, -1);
         self.mailbox[sq.index()] = Piece::Empty;
         self.pieces[p].0 ^= bit;
         self.occupancy[p / 6].0 ^= bit;
@@ -274,6 +278,7 @@ impl Board {
     fn relocate(&mut self, from: Square, to: Square, piece: Piece) {
         let p = piece as usize;
         let bits = (1u64 << from.index()) | (1u64 << to.index());
+        self.eval.relocate(piece, from, to);
         self.mailbox[from.index()] = Piece::Empty;
         self.mailbox[to.index()] = piece;
         self.pieces[p].0 ^= bits;
@@ -379,12 +384,18 @@ impl Board {
         let Some(ep) = self.en_passant else {
             return self.hash;
         };
-        for &m in self.generate_moves().as_slice() {
-            if m.flags() == Move::EP
-                && let Some(undo) = self.make_generated(m)
-            {
-                self.unmake_move(m, undo);
-                return self.hash;
+        let opponent = self.side.other();
+        if self.piece_at(ep) == Piece::Empty
+            && self.piece_at(Square::new(ep.index() as u8 ^ 8)) == opponent.piece(Kind::Pawn)
+        {
+            let mut candidates = self.pieces(self.side.piece(Kind::Pawn));
+            candidates.0 &= crate::attacks::pawn(ep, opponent);
+            while let Some(from) = candidates.pop_lsb() {
+                let m = Move::new(from, ep, Move::EP);
+                if let Some(undo) = self.make_generated(m) {
+                    self.unmake_move(m, undo);
+                    return self.hash;
+                }
             }
         }
         self.hash ^ KEYS[EP + ep.file() as usize]

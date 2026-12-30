@@ -21,6 +21,7 @@ pub struct Entry {
     score: i16,
     pub depth: u8,
     pub bound: Bound,
+    generation: u8,
 }
 
 // Option uses an unused Bound discriminant; even a zero Zobrist key is valid.
@@ -55,6 +56,7 @@ impl Entry {
 pub struct Table {
     slots: Box<[Option<Entry>]>,
     used: usize,
+    generation: u8,
 }
 
 impl Table {
@@ -63,7 +65,11 @@ impl Table {
         Self {
             slots: vec![None; len].into_boxed_slice(),
             used: 0,
+            generation: 0,
         }
+    }
+    pub fn new_search(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
     }
     pub fn clear(&mut self) {
         self.slots.fill(None);
@@ -84,7 +90,16 @@ impl Table {
     pub fn store(&mut self, key: u64, best: Move, score: i32, depth: u8, bound: Bound, ply: usize) {
         let index = self.index(key);
         match self.slots[index] {
-            Some(old) if old.key == key && old.depth > depth && old.bound == Bound::Exact => return,
+            Some(old)
+                if old.generation == self.generation
+                    && (old.depth > depth.saturating_add(2)
+                        || old.depth > depth && (old.bound == Bound::Exact || depth == 0)
+                        || old.depth == depth
+                            && old.bound == Bound::Exact
+                            && bound != Bound::Exact) =>
+            {
+                return;
+            }
             None => self.used += 1,
             _ => {}
         }
@@ -94,6 +109,7 @@ impl Table {
             score: adjust_mate(score, ply as i32) as i16,
             depth,
             bound,
+            generation: self.generation,
         });
     }
 }
@@ -122,6 +138,16 @@ mod tests {
         t.clear();
         assert_eq!(t.hashfull(), 0);
         assert!(t.probe(0).is_none());
+    }
+    #[test]
+    fn protect_deep_bounds_until_next_search() {
+        let mut t = Table::new(1);
+        t.store(0, M, 22, 8, Bound::LowerBound, 0);
+        t.store(1, M, 0, 0, Bound::UpperBound, 0);
+        assert!(t.probe(0).is_some());
+        t.new_search();
+        t.store(1, M, 0, 2, Bound::Exact, 0);
+        assert!(t.probe(1).is_some());
     }
     #[test]
     fn mate_distance_both_signs() {

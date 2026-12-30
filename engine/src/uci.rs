@@ -188,7 +188,8 @@ pub fn run() {
         }
         match cmd {
             "uci" => println!(
-                "id name ChessEngineFaker\nid author Volpisiek\noption name Hash type spin default {DEFAULT_MB} min 1 max {MAX_MB}\noption name OwnBook type check default true\noption name BookPath type string default <empty>\nuciok"
+                "id name ChessEngineFaker {}\nid author Volpisiek\noption name Hash type spin default {DEFAULT_MB} min 1 max {MAX_MB}\noption name OwnBook type check default true\noption name BookPath type string default <empty>\nuciok",
+                env!("CARGO_PKG_VERSION")
             ),
             "isready" => println!("readyok"),
             "ucinewgame" => {

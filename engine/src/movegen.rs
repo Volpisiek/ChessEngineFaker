@@ -47,12 +47,40 @@ impl MoveList {
 impl Board {
     /// Pseudo-legal moves. The final king safety check happens when making a move.
     pub fn generate_moves(&self) -> MoveList {
+        self.generate::<false>()
+    }
+
+    pub(crate) fn generate_tactical(&self) -> MoveList {
+        self.generate::<true>()
+    }
+
+    // Outside check a pawn off both king rays can safely advance. This
+    // proves non-stalemate without building quiet moves at most leaves.
+    pub(crate) fn safe_pawn_push(&self) -> bool {
+        let us = self.side_to_move();
+        let occ = self.occupied().0;
+        let mut pawns = self.pieces(us.piece(Pawn)).0;
+        pawns &= if us == Color::White {
+            (!occ) >> 8
+        } else {
+            (!occ) << 8
+        };
+        if pawns == 0 {
+            return false;
+        }
+        let Some(k) = self.pieces(us.piece(King)).lsb() else {
+            return false;
+        };
+        pawns & !(attacks::rook(k, occ) | attacks::bishop(k, occ)) != 0
+    }
+
+    fn generate<const TACTICAL: bool>(&self) -> MoveList {
         let mut moves = MoveList::default();
         let us = self.side_to_move();
         let them = us.other();
         let occ = self.occupied().0;
         let enemy = self.occupancy(them).0 & !self.pieces(them.piece(King)).0;
-        let targets = !occ | enemy;
+        let targets = if TACTICAL { enemy } else { !occ | enemy };
         let (step, start) = if us == Color::White {
             (8i8, 1)
         } else {
@@ -64,7 +92,7 @@ impl Board {
             if !(0..64).contains(&next) {
                 continue;
             }
-            if occ & (1 << next) == 0 {
+            if (!TACTICAL || !(8..56).contains(&next)) && occ & (1 << next) == 0 {
                 moves.pawn_move(from, Square::new(next as u8), Move::QUIET);
                 if from.index() / 8 == start && occ & (1 << (next + step)) == 0 {
                     moves.push(from, Square::new((next + step) as u8), Move::DOUBLE);
@@ -106,7 +134,7 @@ impl Board {
             }
         }
         let rights = (self.castling() >> (us as u8 * 2)) & 3;
-        if rights != 0 {
+        if !TACTICAL && rights != 0 {
             let base = us as u8 * 56;
             let home = Square::new(base + 4);
             let rook = us.piece(Rook);
