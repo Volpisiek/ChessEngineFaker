@@ -1,6 +1,6 @@
 [package]
 name = "chess-engine-faker"
-version = "1.0.4"
+version = "1.0.5"
 edition = "2024"
 
 [profile.release]
