@@ -165,6 +165,7 @@ struct Search<'a> {
     previous: [Option<(usize, usize)>; MAX_PLY],
     quiet_history: [[[i16; 64]; 64]; 2],
     capture_history: [[[i16; 6]; 64]; 12],
+    eval_stack: [i32; MAX_PLY],
     unstable: bool,
     root_depth: u8,
     draw_path: [bool; MAX_PLY],
@@ -762,9 +763,19 @@ impl Search<'_> {
             return Some(if check { 0 } else { evaluate(b) });
         }
         let prune = !PV && !check && non_pawns != 0 && beta.abs() < MATE_BOUND && b.halfmove() < 90;
-        let static_eval = if prune { evaluate(b) } else { 0 };
+        let static_eval = if check { INF } else { evaluate(b) };
+        self.eval_stack[ply] = static_eval;
+        let improving = !check
+            && if ply >= 2 && self.eval_stack[ply - 2] != INF {
+                static_eval > self.eval_stack[ply - 2]
+            } else if ply >= 4 && self.eval_stack[ply - 4] != INF {
+                static_eval > self.eval_stack[ply - 4]
+            } else {
+                true
+            };
         // Reverse futility pruning before generating moves.
-        if prune && (1..=3).contains(&depth) && static_eval - 95 * i32::from(depth) >= beta {
+        let rfp_margin = (if improving { 105 } else { 75 }) * i32::from(depth);
+        if prune && (1..=3).contains(&depth) && static_eval - rfp_margin >= beta {
             return Some(beta);
         }
         // Null-move pruning before generating moves. Never in check.
@@ -800,7 +811,13 @@ impl Search<'_> {
         let mut tried_caps = [Move::EMPTY; 32];
         let mut tried_caps_count = 0;
         let mut quiet_count = 0;
-        let lmp_limit = 3 + usize::from(depth).pow(2);
+        let base_lmp = 3 + usize::from(depth).pow(2);
+        let lmp_limit = if improving {
+            base_lmp
+        } else {
+            base_lmp / 2 + 1
+        };
+        let fut_margin = (if improving { 120 } else { 85 }) * i32::from(depth);
         let pinned = if check { 0 } else { b.pinned(us) };
         let mut child = Line::NEW;
         while let Some(m) = picker.next(b, &self.quiet_history, &self.capture_history) {
@@ -817,7 +834,7 @@ impl Search<'_> {
                 && is_quiet
                 && m.flags() != Move::CASTLE
                 && b.piece_at(m.from()) != us.piece(Kind::Pawn)
-                && static_eval + 110 * i32::from(depth) <= alpha;
+                && static_eval + fut_margin <= alpha;
             let gives_chk = b.gives_check(m);
             if (lmp || futility) && !gives_chk {
                 pruned = true;
@@ -998,6 +1015,7 @@ fn search_worker(
         previous: [None; MAX_PLY],
         quiet_history: initial_state.quiet_history,
         capture_history: initial_state.capture_history,
+        eval_stack: [INF; MAX_PLY],
         unstable: false,
         root_depth: 0,
         draw_path: [false; MAX_PLY],
@@ -1362,6 +1380,7 @@ mod tests {
             previous: [None; MAX_PLY],
             quiet_history: [[[0; 64]; 64]; 2],
             capture_history: [[[0; 6]; 64]; 12],
+            eval_stack: [INF; MAX_PLY],
             unstable: false,
             root_depth: 1,
             draw_path: [false; MAX_PLY],
@@ -1435,6 +1454,7 @@ mod tests {
             previous: [None; MAX_PLY],
             quiet_history: [[[0; 64]; 64]; 2],
             capture_history: [[[0; 6]; 64]; 12],
+            eval_stack: [INF; MAX_PLY],
             unstable: false,
             root_depth: 1,
             draw_path: [false; MAX_PLY],
