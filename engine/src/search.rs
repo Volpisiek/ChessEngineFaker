@@ -1229,6 +1229,8 @@ fn search_worker(
     let root = board.generate_moves();
     let mut best = first_legal(board, root.as_slice());
     let mut previous: i32 = 0;
+    let mut stable_iters = 0u8;
+    let mut score_drop = 0i32;
     let max_depth = limits.depth.unwrap_or(127).clamp(1, 127);
     let base_delta = 18 + (thread_id % 3) as i32 * 8;
     'iteration: for depth in 1..=max_depth {
@@ -1297,9 +1299,18 @@ fn search_worker(
         previous = score;
         if line.len > 0 {
             let move_changed = depth > 1 && best != Some(line.moves[0]);
-            let score_dropped =
-                depth > 1 && prev_score.abs() < MATE_BOUND && score + 30 <= prev_score;
-            ctx.unstable = move_changed || score_dropped;
+            score_drop = if depth > 1 && prev_score.abs() < MATE_BOUND && score.abs() < MATE_BOUND {
+                prev_score - score
+            } else {
+                0
+            };
+            let dropped = score_drop >= 30;
+            if move_changed || dropped {
+                stable_iters = 0;
+            } else if depth > 1 {
+                stable_iters = stable_iters.saturating_add(1);
+            }
+            ctx.unstable = move_changed || dropped;
             best = Some(line.moves[0]);
         }
         if thread_id == 0 {
@@ -1321,12 +1332,21 @@ fn search_worker(
             }
             if let Some(soft) = limits.soft {
                 if limits.game_clock {
-                    let budget = if ctx.unstable {
-                        let extended = soft.saturating_mul(5) / 4;
-                        limits.hard.map_or(extended, |h| extended.min(h))
+                    let num = if score_drop >= 70 {
+                        150
+                    } else if ctx.unstable {
+                        125
+                    } else if stable_iters >= 6 && score.abs() >= 150 {
+                        55
+                    } else if stable_iters >= 4 {
+                        65
+                    } else if stable_iters >= 2 {
+                        75
                     } else {
-                        soft * 3 / 4
+                        85
                     };
+                    let scaled = soft.saturating_mul(num) / 100;
+                    let budget = limits.hard.map_or(scaled, |h| scaled.min(h));
                     if elapsed >= budget || elapsed + (elapsed - started) * 3 >= budget {
                         break;
                     }
