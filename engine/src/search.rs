@@ -7,7 +7,10 @@ use crate::{
     types::{Kind, Move},
 };
 use std::{
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -18,6 +21,72 @@ pub const MAX_PLY: usize = 128;
 pub const MATE_BOUND: i32 = MATE_SCORE - 2 * MAX_PLY as i32;
 pub const DEFAULT_THREADS: usize = 1;
 pub const MAX_THREADS: usize = 64;
+const MAX_HIST: i32 = 16384;
+
+/// Persistent per-game search heuristics decayed across `go` calls and cleared on `ucinewgame`.
+#[derive(Clone)]
+pub struct SearchState {
+    quiet_history: [[[i16; 64]; 64]; 2],
+    capture_history: [[[i16; 6]; 64]; 12],
+    counters: [[Move; 64]; 12],
+}
+
+impl Default for SearchState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SearchState {
+    pub fn new() -> Self {
+        Self {
+            quiet_history: [[[0; 64]; 64]; 2],
+            capture_history: [[[0; 6]; 64]; 12],
+            counters: [[Move::EMPTY; 64]; 12],
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.quiet_history = [[[0; 64]; 64]; 2];
+        self.capture_history = [[[0; 6]; 64]; 12];
+        self.counters = [[Move::EMPTY; 64]; 12];
+    }
+
+    pub fn decay(&mut self) {
+        for side in &mut self.quiet_history {
+            for from in side {
+                for entry in from {
+                    *entry >>= 1;
+                }
+            }
+        }
+        for piece in &mut self.capture_history {
+            for to in piece {
+                for entry in to {
+                    *entry >>= 1;
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn update_gravity(entry: &mut i16, bonus: i32) {
+    let b = bonus.clamp(-MAX_HIST, MAX_HIST);
+    let v = *entry as i32;
+    *entry = (v + b - v * b.abs() / MAX_HIST) as i16;
+}
+
+#[inline]
+fn capture_victim(b: &Board, m: Move) -> usize {
+    if m.flags() == Move::EP {
+        0
+    } else if m.flags() & Move::CAPTURE != 0 {
+        b.piece_at(m.to()) as usize % 6
+    } else {
+        0
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 pub struct Limits {
@@ -95,6 +164,7 @@ struct Search<'a> {
     counters: [[Move; 64]; 12],
     previous: [Option<(usize, usize)>; MAX_PLY],
     quiet_history: [[[i16; 64]; 64]; 2],
+    capture_history: [[[i16; 6]; 64]; 12],
     unstable: bool,
     root_depth: u8,
     draw_path: [bool; MAX_PLY],
@@ -150,7 +220,12 @@ impl MovePicker {
         }
     }
 
-    fn next(&mut self, b: &Board, history: &[[[i16; 64]; 64]; 2]) -> Option<Move> {
+    fn next(
+        &mut self,
+        b: &Board,
+        history: &[[[i16; 64]; 64]; 2],
+        cap_history: &[[[i16; 6]; 64]; 12],
+    ) -> Option<Move> {
         loop {
             match self.stage {
                 Stage::TtMove => {
@@ -163,7 +238,15 @@ impl MovePicker {
                     self.list = b.generate_tactical();
                     let moves = self.list.as_slice();
                     for (j, &m) in moves.iter().enumerate() {
-                        self.scores[j] = Search::tactical_priority(b, m);
+                        let mut score = Search::tactical_priority(b, m);
+                        if m.flags() & Move::CAPTURE != 0 {
+                            let piece = b.piece_at(m.from()) as usize;
+                            if piece < 12 {
+                                score +=
+                                    cap_history[piece][m.to().index()][capture_victim(b, m)] as i32;
+                            }
+                        }
+                        self.scores[j] = score;
                     }
                     self.idx = 0;
                     self.stage = Stage::GoodTactical;
@@ -304,20 +387,15 @@ fn first_legal(board: &mut Board, moves: &[Move]) -> Option<Move> {
 impl Search<'_> {
     fn priority(&self, b: &Board, m: Move, ply: usize) -> i32 {
         if tactical(m) {
-            let victim = if m.flags() == Move::EP {
-                1
-            } else if m.flags() & Move::CAPTURE != 0 {
-                1 + b.piece_at(m.to()) as i32 % 6
-            } else {
-                0
-            };
-            let attacker = b.piece_at(m.from()) as i32 % 6;
-            let promo = if m.is_promotion() {
-                1 + (m.flags() & 3) as i32
-            } else {
-                0
-            };
-            return 50_000 + victim * 100 - attacker * 10 + promo * 125;
+            let mut score = Self::tactical_priority(b, m);
+            if m.flags() & Move::CAPTURE != 0 {
+                let piece = b.piece_at(m.from()) as usize;
+                if piece < 12 {
+                    score +=
+                        self.capture_history[piece][m.to().index()][capture_victim(b, m)] as i32;
+                }
+            }
+            return score;
         }
         let [first, second] = self.killers[ply];
         if m == first {
@@ -349,7 +427,21 @@ impl Search<'_> {
         let h =
             &mut self.quiet_history[b.side_to_move() as usize][m.from().index()][m.to().index()];
         let bonus = (i32::from(depth).pow(2) * scale).clamp(-2048, 2048);
-        *h = (*h as i32 + bonus - bonus.abs() * (*h as i32) / 16384) as i16;
+        update_gravity(h, bonus);
+    }
+
+    fn update_capture_history(&mut self, b: &Board, m: Move, depth: u8, scale: i32) {
+        if m.flags() & Move::CAPTURE != 0 {
+            let piece = b.piece_at(m.from()) as usize;
+            if piece < 12 {
+                let victim = capture_victim(b, m);
+                let bonus = (i32::from(depth).pow(2) * scale).clamp(-2048, 2048);
+                update_gravity(
+                    &mut self.capture_history[piece][m.to().index()][victim],
+                    bonus,
+                );
+            }
+        }
     }
 
     fn repeated(&self, ply: usize, halfmove: u32, plies_from_null: usize) -> bool {
@@ -437,7 +529,7 @@ impl Search<'_> {
         } else {
             0
         };
-        50_000 + victim * 100 - attacker * 10 + promo * 125
+        500_000 + victim * 3200 - attacker * 320 + promo * 4000
     }
 
     /// Dedicated quiescence search without Line/tried buffers or stalemate fallback movegen.
@@ -705,11 +797,13 @@ impl Search<'_> {
         let mut pruned = false;
         let mut tried = [Move::EMPTY; 32];
         let mut tried_count = 0;
+        let mut tried_caps = [Move::EMPTY; 32];
+        let mut tried_caps_count = 0;
         let mut quiet_count = 0;
         let lmp_limit = 3 + usize::from(depth).pow(2);
         let pinned = if check { 0 } else { b.pinned(us) };
         let mut child = Line::NEW;
-        while let Some(m) = picker.next(b, &self.quiet_history) {
+        while let Some(m) = picker.next(b, &self.quiet_history, &self.capture_history) {
             let is_quiet = !tactical(m);
             let lmp = prune
                 && (1..=3).contains(&depth)
@@ -819,18 +913,30 @@ impl Search<'_> {
                 }
                 alpha = alpha.max(score);
                 if alpha >= beta {
-                    if depth > 0 && !tactical(m) {
-                        self.reward(b, m, ply, depth);
-                        for &earlier in &tried[..tried_count] {
-                            self.update_history(b, earlier, depth, -6);
+                    if depth > 0 {
+                        if !tactical(m) {
+                            self.reward(b, m, ply, depth);
+                            for &earlier in &tried[..tried_count] {
+                                self.update_history(b, earlier, depth, -6);
+                            }
+                        } else if m.flags() & Move::CAPTURE != 0 {
+                            self.update_capture_history(b, m, depth, 16);
+                        }
+                        for &earlier in &tried_caps[..tried_caps_count] {
+                            self.update_capture_history(b, earlier, depth, -6);
                         }
                     }
                     break;
                 }
             }
-            if depth > 0 && is_quiet && tried_count < tried.len() {
-                tried[tried_count] = m;
-                tried_count += 1;
+            if depth > 0 {
+                if is_quiet && tried_count < tried.len() {
+                    tried[tried_count] = m;
+                    tried_count += 1;
+                } else if m.flags() & Move::CAPTURE != 0 && tried_caps_count < tried_caps.len() {
+                    tried_caps[tried_caps_count] = m;
+                    tried_caps_count += 1;
+                }
             }
         }
         if best == -INF {
@@ -867,13 +973,14 @@ fn search_worker(
     board: &mut Board,
     history: &[u64],
     tt: &Table,
+    initial_state: &SearchState,
     limits: Limits,
     thread_id: usize,
     stop: &AtomicBool,
     extra_stop: Option<&AtomicBool>,
     shared_nodes: Option<&AtomicU64>,
     mut report: impl FnMut(Info<'_>),
-) -> Option<Move> {
+) -> (Option<Move>, Option<SearchState>) {
     let mut ctx = Search {
         start: Instant::now(),
         limits,
@@ -887,9 +994,10 @@ fn search_worker(
         path: [0; MAX_PLY],
         tt,
         killers: [[Move::EMPTY; 2]; MAX_PLY],
-        counters: [[Move::EMPTY; 64]; 12],
+        counters: initial_state.counters,
         previous: [None; MAX_PLY],
-        quiet_history: [[[0; 64]; 64]; 2],
+        quiet_history: initial_state.quiet_history,
+        capture_history: initial_state.capture_history,
         unstable: false,
         root_depth: 0,
         draw_path: [false; MAX_PLY],
@@ -1003,7 +1111,16 @@ fn search_worker(
         }
     }
     ctx.flush_nodes();
-    best
+    let final_state = if thread_id == 0 {
+        Some(SearchState {
+            quiet_history: ctx.quiet_history,
+            capture_history: ctx.capture_history,
+            counters: ctx.counters,
+        })
+    } else {
+        None
+    };
+    (best, final_state)
 }
 
 /// History contains the repetition keys before each game move, excluding the current position.
@@ -1016,7 +1133,11 @@ pub fn search(
     report: impl FnMut(Info<'_>),
 ) -> Option<Move> {
     tt.new_search();
-    search_worker(board, history, tt, limits, 0, stop, None, None, report)
+    let state = SearchState::new();
+    search_worker(
+        board, history, tt, &state, limits, 0, stop, None, None, report,
+    )
+    .0
 }
 
 /// Lazy SMP search sharing a lockless transposition table across worker threads.
@@ -1029,10 +1150,37 @@ pub fn search_smp(
     stop: &AtomicBool,
     report: impl FnMut(Info<'_>),
 ) -> Option<Move> {
+    let state = Mutex::new(SearchState::new());
+    search_smp_with_state(board, history, tt, &state, limits, threads, stop, report)
+}
+
+/// Lazy SMP search with persistent decayed heuristic state across `go` calls in a game.
+#[allow(clippy::too_many_arguments)]
+pub fn search_smp_with_state(
+    board: &mut Board,
+    history: &[u64],
+    tt: &Table,
+    state: &Mutex<SearchState>,
+    limits: Limits,
+    threads: usize,
+    stop: &AtomicBool,
+    report: impl FnMut(Info<'_>),
+) -> Option<Move> {
     let threads = threads.clamp(1, MAX_THREADS);
     tt.new_search();
+    let snapshot = {
+        let mut guard = state.lock().expect("search state poisoned");
+        guard.decay();
+        guard.clone()
+    };
     if threads == 1 {
-        return search_worker(board, history, tt, limits, 0, stop, None, None, report);
+        let (best, next_state) = search_worker(
+            board, history, tt, &snapshot, limits, 0, stop, None, None, report,
+        );
+        if let Some(s) = next_state {
+            *state.lock().expect("search state poisoned") = s;
+        }
+        return best;
     }
     let helpers_stop = AtomicBool::new(false);
     let total_nodes = AtomicU64::new(0);
@@ -1042,11 +1190,12 @@ pub fn search_smp(
         ..Limits::default()
     };
     let root_board = board.clone();
-    thread::scope(|scope| {
+    let (best, next_state) = thread::scope(|scope| {
         for tid in 1..threads {
             let mut helper_board = root_board.clone();
             let h_stop = &helpers_stop;
             let nodes = &total_nodes;
+            let snap = &snapshot;
             thread::Builder::new()
                 .stack_size(8 * 1024 * 1024)
                 .spawn_scoped(scope, move || {
@@ -1054,6 +1203,7 @@ pub fn search_smp(
                         &mut helper_board,
                         history,
                         tt,
+                        snap,
                         helper_limits,
                         tid,
                         stop,
@@ -1064,10 +1214,11 @@ pub fn search_smp(
                 })
                 .expect("cannot start helper search thread");
         }
-        let best = search_worker(
+        let res = search_worker(
             board,
             history,
             tt,
+            &snapshot,
             limits,
             0,
             stop,
@@ -1076,8 +1227,12 @@ pub fn search_smp(
             report,
         );
         helpers_stop.store(true, Ordering::Relaxed);
-        best
-    })
+        res
+    });
+    if let Some(s) = next_state {
+        *state.lock().expect("search state poisoned") = s;
+    }
+    best
 }
 
 #[cfg(test)]
@@ -1206,6 +1361,7 @@ mod tests {
             counters: [[Move::EMPTY; 64]; 12],
             previous: [None; MAX_PLY],
             quiet_history: [[[0; 64]; 64]; 2],
+            capture_history: [[[0; 6]; 64]; 12],
             unstable: false,
             root_depth: 1,
             draw_path: [false; MAX_PLY],
@@ -1278,6 +1434,7 @@ mod tests {
             counters: [[Move::EMPTY; 64]; 12],
             previous: [None; MAX_PLY],
             quiet_history: [[[0; 64]; 64]; 2],
+            capture_history: [[[0; 6]; 64]; 12],
             unstable: false,
             root_depth: 1,
             draw_path: [false; MAX_PLY],
@@ -1321,5 +1478,34 @@ mod tests {
         )
         .unwrap();
         assert!(best.is_promotion() && p_score > 700, "{best} {p_score}");
+    }
+
+    #[test]
+    fn search_state_gravity_decay_and_clear() {
+        let mut entry = 0i16;
+        for _ in 0..200 {
+            update_gravity(&mut entry, 2048);
+        }
+        assert!(
+            entry > 15_000 && (entry as i32) <= MAX_HIST,
+            "entry={entry}"
+        );
+        for _ in 0..200 {
+            update_gravity(&mut entry, -2048);
+        }
+        assert!(
+            entry < -15_000 && (entry as i32) >= -MAX_HIST,
+            "entry={entry}"
+        );
+
+        let mut state = SearchState::new();
+        state.quiet_history[0][12][28] = 1000;
+        state.capture_history[0][28][1] = -800;
+        state.decay();
+        assert_eq!(state.quiet_history[0][12][28], 500);
+        assert_eq!(state.capture_history[0][28][1], -400);
+        state.clear();
+        assert_eq!(state.quiet_history[0][12][28], 0);
+        assert_eq!(state.capture_history[0][28][1], 0);
     }
 }

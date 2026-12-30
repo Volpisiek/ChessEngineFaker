@@ -1,14 +1,16 @@
 use crate::{
     board::{Board, START_FEN},
     book::Book,
-    search::{self, DEFAULT_THREADS, Info, Limits, MATE_BOUND, MATE_SCORE, MAX_THREADS},
+    search::{
+        self, DEFAULT_THREADS, Info, Limits, MATE_BOUND, MATE_SCORE, MAX_THREADS, SearchState,
+    },
     tt::{DEFAULT_MB, MAX_MB, Table},
     types::{Color, Kind},
 };
 use std::{
     io::{self, BufRead, Write},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -142,7 +144,13 @@ struct Worker {
     infinite: bool,
 }
 impl Worker {
-    fn spawn(mut pos: Position, args: &[&str], table: Arc<Table>, threads: usize) -> Self {
+    fn spawn(
+        mut pos: Position,
+        args: &[&str],
+        table: Arc<Table>,
+        state: Arc<Mutex<SearchState>>,
+        threads: usize,
+    ) -> Self {
         let limits = limits(args, pos.board.side_to_move());
         let infinite = args.contains(&"infinite")
             || args.contains(&"ponder")
@@ -152,10 +160,11 @@ impl Worker {
         let handle = thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                let best = search::search_smp(
+                let best = search::search_smp_with_state(
                     &mut pos.board,
                     &pos.history,
                     &table,
+                    &state,
                     limits,
                     threads,
                     &flag,
@@ -205,6 +214,7 @@ pub fn run() {
     let mut threads = DEFAULT_THREADS;
     let mut book = Book::discover();
     let mut table = Arc::new(Table::new(DEFAULT_MB));
+    let state = Arc::new(Mutex::new(SearchState::new()));
     let mut pos = Position::start();
     let mut worker: Option<Worker> = None;
     for line in io::stdin().lock().lines().map_while(Result::ok) {
@@ -228,6 +238,7 @@ pub fn run() {
             "ucinewgame" => {
                 pos = Position::start();
                 table.clear();
+                state.lock().expect("search state poisoned").clear();
             }
             "setoption" => match args {
                 ["name", a, b]
@@ -283,7 +294,13 @@ pub fn run() {
                 {
                     println!("info depth 0 score cp 0 string book\nbestmove {m}");
                 } else {
-                    worker = Some(Worker::spawn(pos.clone(), args, table.clone(), threads));
+                    worker = Some(Worker::spawn(
+                        pos.clone(),
+                        args,
+                        table.clone(),
+                        state.clone(),
+                        threads,
+                    ));
                 }
             }
             "quit" => break,
