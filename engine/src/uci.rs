@@ -170,6 +170,8 @@ impl Worker {
 
 pub fn run() {
     let mut own_book = true;
+    let mut book_depth = 40u32;
+    let mut min_weight = 1u16;
     let mut book = Book::discover();
     let table = Arc::new(Mutex::new(Table::new(DEFAULT_MB)));
     let mut pos = Position::start();
@@ -188,7 +190,7 @@ pub fn run() {
         }
         match cmd {
             "uci" => println!(
-                "id name ChessEngineFaker {}\nid author Volpisiek\noption name Hash type spin default {DEFAULT_MB} min 1 max {MAX_MB}\noption name OwnBook type check default true\noption name BookPath type string default <empty>\nuciok",
+                "id name ChessEngineFaker {}\nid author Volpisiek\noption name Hash type spin default {DEFAULT_MB} min 1 max {MAX_MB}\noption name OwnBook type check default true\noption name BookPath type string default <empty>\noption name BookDepth type spin default 40 min 0 max 1024\noption name BookMinWeight type spin default 1 min 1 max 65535\nuciok",
                 env!("CARGO_PKG_VERSION")
             ),
             "isready" => println!("readyok"),
@@ -200,6 +202,16 @@ pub fn run() {
                 ["name", name, "value", value] if name.eq_ignore_ascii_case("OwnBook") => {
                     if let Ok(enabled) = value.to_ascii_lowercase().parse::<bool>() {
                         own_book = enabled;
+                    }
+                }
+                ["name", name, "value", value] if name.eq_ignore_ascii_case("BookDepth") => {
+                    if let Ok(n @ 0..=1024) = value.parse() {
+                        book_depth = n;
+                    }
+                }
+                ["name", name, "value", value] if name.eq_ignore_ascii_case("BookMinWeight") => {
+                    if let Ok(n @ 1..=65535) = value.parse() {
+                        min_weight = n;
                     }
                 }
                 ["name", name, "value", path @ ..] if name.eq_ignore_ascii_case("BookPath") => {
@@ -220,7 +232,15 @@ pub fn run() {
                 }
             }
             "go" => {
-                if own_book && let Some(m) = book.as_mut().and_then(|b| b.choose(&mut pos.board)) {
+                // Count plies from the FEN, including games supplied without move history.
+                let ply =
+                    (pos.board.fullmove() - 1).saturating_mul(2) + pos.board.side_to_move() as u32;
+                if own_book
+                    && ply < book_depth
+                    && let Some(m) = book
+                        .as_mut()
+                        .and_then(|b| b.choose(&mut pos.board, min_weight))
+                {
                     println!("info depth 0 score cp 0 string book\nbestmove {m}");
                 } else {
                     worker = Some(Worker::spawn(pos.clone(), args, table.clone()));

@@ -25,7 +25,7 @@ fn handshake_and_interrupt() {
     let out = session(
         "uci\nsetoption name OwnBook value false\nucinewgame\nposition startpos\ngo infinite\nisready\nstop\nquit\n",
     );
-    assert!(out.contains("id name ChessEngineFaker 1.0.3"));
+    assert!(out.contains("id name ChessEngineFaker 1.0.4"));
     assert!(out.contains("id author "));
     assert!(out.contains("option name Hash type spin default 64"));
     assert!(out.contains("uciok"));
@@ -52,6 +52,8 @@ fn default_book_and_disabled_search() {
         "uci\nposition startpos\ngo depth 1\nsetoption name OwnBook value false\ngo depth 1\n",
     );
     assert!(out.contains("option name OwnBook type check default true"));
+    assert!(out.contains("option name BookDepth type spin default 40"));
+    assert!(out.contains("option name BookMinWeight type spin default 1"));
     assert!(out.contains("option name BookPath type string"));
     assert_eq!(
         out.matches("info depth 0 score cp 0 string book").count(),
@@ -89,6 +91,15 @@ fn custom_path_missing_or_malformed_book() {
     record.extend_from_slice(&[0x02, 0x10, 0, 1, 0, 0, 0, 0]); // a2a3
     std::fs::write(&path, record).unwrap();
     let out = session(&commands);
+    for option in ["BookMinWeight value 2", "BookDepth value 0"] {
+        let filtered = session(&format!("setoption name {option}\n{commands}"));
+        assert!(filtered.contains("info depth 1 score") && !filtered.contains("string book"));
+    }
+    let late = session(&commands.replace(
+        "startpos",
+        "fen rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 21",
+    ));
+    assert!(!late.contains("string book"));
     std::fs::remove_file(&path).unwrap();
     std::fs::remove_dir(&dir).unwrap();
     assert_eq!(

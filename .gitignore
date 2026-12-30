@@ -1,6 +1,7 @@
 /engine/target/
 /engine/target_v102/
 /engine/target_v103/
+/engine/target_v104/
 *.exe
 
 __pycache__/

@@ -129,7 +129,7 @@ impl Book {
             .find_map(|dir| Self::load(dir.join(PATH)).ok())
     }
 
-    pub fn choose(&mut self, board: &mut Board) -> Option<Move> {
+    pub fn choose(&mut self, board: &mut Board, min_weight: u16) -> Option<Move> {
         let key = polyglot_hash(board);
         let start = self.entries.partition_point(|e| e.key < key);
         let rest = &self.entries[start..];
@@ -142,7 +142,7 @@ impl Book {
         let mut total = 0u64;
         // Weighted reservoir sampling. Only legal, positive weights contribute.
         for e in &rest[..count] {
-            if e.weight == 0 {
+            if e.weight < min_weight.max(1) {
                 continue;
             }
             if let Some(m) = decode(board, moves.as_slice(), e.raw_move) {
@@ -272,7 +272,7 @@ mod tests {
         };
         let mut e4 = 0;
         for _ in 0..1000 {
-            match book.choose(&mut b).unwrap().to_string().as_str() {
+            match book.choose(&mut b, 1).unwrap().to_string().as_str() {
                 "e2e4" => e4 += 1,
                 "d2d4" => {}
                 other => panic!("{other}"),
@@ -281,6 +281,6 @@ mod tests {
         assert!((700..800).contains(&e4));
         assert_eq!(b, saved);
         book.entries.drain(1..3);
-        assert!(book.choose(&mut b).is_none());
+        assert!(book.choose(&mut b, 1).is_none());
     }
 }
