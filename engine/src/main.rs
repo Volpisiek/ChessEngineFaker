@@ -8,8 +8,7 @@ use std::{env, time::Instant};
 fn main() -> Result<(), &'static str> {
     let mut args = env::args().skip(1);
     let Some(cmd) = args.next() else {
-        let board = Board::from_fen(START_FEN)?;
-        println!("{board}\nZobrist: {:#018x}", board.hash());
+        chess_engine_faker::uci::run();
         return Ok(());
     };
     let run = match cmd.as_str() {

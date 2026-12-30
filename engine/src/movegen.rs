@@ -19,6 +19,10 @@ impl Default for MoveList {
 }
 
 impl MoveList {
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [Move] {
+        &mut self.moves[..self.len]
+    }
+
     pub fn as_slice(&self) -> &[Move] {
         &self.moves[..self.len]
     }

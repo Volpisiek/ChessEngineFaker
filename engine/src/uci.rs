@@ -1,1 +1,295 @@
+use crate::{
+    board::{Board, START_FEN},
+    search::{self, Info, Limits, MATE_SCORE, MAX_PLY},
+    types::{Color, Kind},
+};
+use std::{
+    io::{self, BufRead, Write},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+};
 
+#[derive(Clone)]
+struct Position {
+    board: Board,
+    history: Vec<u64>,
+}
+
+impl Position {
+    fn start() -> Self {
+        Self {
+            board: Board::from_fen(START_FEN).unwrap(),
+            history: Vec::new(),
+        }
+    }
+
+    fn parse(args: &[&str]) -> Option<Self> {
+        let (mut board, rest) = match args {
+            ["startpos", tail @ ..] => (Board::from_fen(START_FEN).ok()?, tail),
+            ["fen", tail @ ..] if tail.len() >= 6 => {
+                (Board::from_fen(&tail[..6].join(" ")).ok()?, &tail[6..])
+            }
+            _ => return None,
+        };
+        for side in [Color::White, Color::Black] {
+            if board.pieces(side.piece(Kind::King)).count() != 1
+                || board.occupancy(side).count() > 16
+            {
+                return None;
+            }
+        }
+        let moves = match rest {
+            [] => &[][..],
+            ["moves", tail @ ..] => tail,
+            _ => return None,
+        };
+        let mut history = Vec::with_capacity(moves.len());
+        for &text in moves {
+            let m = board
+                .generate_moves()
+                .as_slice()
+                .iter()
+                .copied()
+                .find(|m| m.to_string() == text)?;
+            history.push(board.repetition_key());
+            board.make_generated(m)?;
+        }
+        Some(Self { board, history })
+    }
+}
+
+fn limits(args: &[&str], side: Color) -> Limits {
+    let value = |key: &str| {
+        args.windows(2)
+            .find(|p| p[0] == key)
+            .and_then(|p| p[1].parse::<u64>().ok())
+    };
+    let (time, inc) = if side == Color::White {
+        ("wtime", "winc")
+    } else {
+        ("btime", "binc")
+    };
+    Limits::timed(
+        value("depth").map(|d| d.clamp(1, 127) as u8),
+        value("movetime"),
+        value(time),
+        value(inc).unwrap_or(0),
+        value("movestogo").unwrap_or(30),
+    )
+}
+
+fn info(i: Info<'_>) {
+    let nps = (i.nodes as u128 * 1_000_000_000) / i.elapsed.as_nanos().max(1);
+    let mut out = io::stdout().lock();
+    let _ = write!(out, "info depth {} score ", i.depth);
+    if i.score.abs() >= MATE_SCORE - MAX_PLY as i32 {
+        let moves = (MATE_SCORE - i.score.abs() + 1) / 2 * i.score.signum();
+        let _ = write!(out, "mate {moves}");
+    } else {
+        let _ = write!(out, "cp {}", i.score);
+    }
+    let _ = write!(
+        out,
+        " nodes {} nps {nps} time {}",
+        i.nodes,
+        i.elapsed.as_millis()
+    );
+    if !i.pv.is_empty() {
+        let _ = write!(out, " pv");
+        for m in i.pv {
+            let _ = write!(out, " {m}");
+        }
+    }
+    let _ = writeln!(out);
+    let _ = out.flush();
+}
+
+struct Worker {
+    stop: Arc<AtomicBool>,
+    handle: JoinHandle<()>,
+    infinite: bool,
+}
+impl Worker {
+    fn spawn(mut pos: Position, args: &[&str]) -> Self {
+        let limits = limits(args, pos.board.side_to_move());
+        let infinite =
+            args.contains(&"infinite") || (limits.depth.is_none() && limits.hard.is_none());
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let handle = thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let best = search::search(&mut pos.board, &pos.history, limits, &flag, info);
+                while infinite && !flag.load(Ordering::Relaxed) {
+                    thread::park();
+                }
+                match best {
+                    Some(m) => println!("bestmove {m}"),
+                    None => println!("bestmove 0000"),
+                }
+            })
+            .expect("cannot start search thread");
+        Self {
+            stop,
+            handle,
+            infinite,
+        }
+    }
+
+    fn finish(self, cancel: bool) {
+        if cancel || self.infinite {
+            self.stop.store(true, Ordering::Relaxed);
+            self.handle.thread().unpark();
+        }
+        self.handle.join().expect("search thread failed");
+    }
+}
+
+pub fn run() {
+    let mut pos = Position::start();
+    let mut worker: Option<Worker> = None;
+    for line in io::stdin().lock().lines().map_while(Result::ok) {
+        let words: Vec<_> = line.split_ascii_whitespace().collect();
+        let Some((&cmd, args)) = words.split_first() else {
+            continue;
+        };
+        if matches!(cmd, "stop" | "quit" | "ucinewgame" | "position" | "go")
+            && let Some(w) = worker.take()
+        {
+            w.finish(true);
+        }
+        match cmd {
+            "uci" => println!("id name ChessEngineFaker\nid author Volpisiek\nuciok"),
+            "isready" => println!("readyok"),
+            "ucinewgame" => pos = Position::start(),
+            "position" => {
+                if let Some(next) = Position::parse(args) {
+                    pos = next
+                } else {
+                    println!("info string invalid position")
+                }
+            }
+            "go" => worker = Some(Worker::spawn(pos.clone(), args)),
+            "quit" => break,
+            _ => {}
+        }
+        let _ = io::stdout().flush();
+    }
+    if let Some(w) = worker {
+        w.finish(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::Move;
+    use std::time::Duration;
+
+    fn parse(text: &str) -> Position {
+        Position::parse(&text.split_whitespace().collect::<Vec<_>>()).unwrap()
+    }
+
+    fn result(pos: &mut Position, depth: u8) -> (Option<Move>, i32) {
+        let saved = pos.board.clone();
+        let mut score = None;
+        let best = search::search(
+            &mut pos.board,
+            &pos.history,
+            Limits {
+                depth: Some(depth),
+                ..Limits::default()
+            },
+            &AtomicBool::new(false),
+            |i| score = Some(i.score),
+        );
+        assert_eq!(pos.board, saved);
+        (best, score.unwrap())
+    }
+
+    #[test]
+    fn replay_and_bestmove() {
+        let mut pos = parse("startpos moves e2e4 e7e5 g1f3");
+        assert_eq!(
+            pos.board.to_fen(),
+            "rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2"
+        );
+        assert_eq!(pos.history.len(), 3);
+        let (best, _) = result(&mut pos, 3);
+        assert!(pos.board.make_move(best.unwrap()).is_some());
+        assert!(Position::parse(&["startpos", "moves", "e2e5"]).is_none());
+        let promoted = parse("fen 7k/P7/8/8/8/8/8/4K3 w - - 0 1 moves a7a8n");
+        assert_eq!(promoted.board.to_fen(), "N6k/8/8/8/8/8/8/4K3 b - - 0 1");
+    }
+
+    #[test]
+    fn game_repetition_and_fifty_moves() {
+        let mut repeated = parse("startpos moves g1f3 g8f6 f3g1 f6g8 g1f3 g8f6 f3g1 f6g8");
+        assert_eq!(result(&mut repeated, 1).1, 0);
+        let mut twice = parse("startpos moves g1f3 g8f6 f3g1 f6g8");
+        assert_ne!(result(&mut twice, 1).1, 0);
+        let mut fifty = parse("fen 7k/8/8/8/8/8/3Q4/4K3 w - - 100 51");
+        assert_eq!(result(&mut fifty, 2).1, 0);
+        let mut stalemate = parse("fen k7/8/1QK5/8/8/8/8/8 b - - 0 1");
+        assert_eq!(result(&mut stalemate, 1), (None, 0));
+        let mut mate = parse("fen k7/1Q6/2K5/8/8/8/8/8 b - - 100 51");
+        assert_eq!(result(&mut mate, 1), (None, -MATE_SCORE));
+    }
+
+    #[test]
+    fn ep_key_requires_legal_capture() {
+        for (fen, equal) in [
+            ("k7/8/8/r4pPK/8/8/8/8 w - f6 0 2", true),
+            ("k7/8/8/5pPK/8/8/8/8 w - f6 0 2", false),
+        ] {
+            let mut board = Board::from_fen(fen).unwrap();
+            let plain = Board::from_fen(&fen.replace("f6", "-")).unwrap();
+            assert_eq!(board.repetition_key() == plain.hash(), equal);
+        }
+    }
+
+    #[test]
+    fn forced_mates() {
+        for (fen, plies) in [
+            ("fen k7/8/2K5/8/8/8/1Q6/8 w - - 0 1", 1),
+            ("fen k7/8/2K5/4Q3/8/8/8/8 w - - 0 1", 3),
+        ] {
+            let mut pos = parse(fen);
+            let (best, score) = result(&mut pos, plies);
+            assert_eq!(score, MATE_SCORE - i32::from(plies));
+            pos.board.make_move(best.unwrap()).unwrap();
+            if plies == 3 {
+                let mut replies = 0;
+                for &reply in pos.board.generate_moves().as_slice() {
+                    if let Some(undo) = pos.board.make_generated(reply) {
+                        replies += 1;
+                        let (finish, value) = result(&mut pos, 1);
+                        assert_eq!(value, MATE_SCORE - 1);
+                        let last = pos.board.make_move(finish.unwrap()).unwrap();
+                        assert_eq!(result(&mut pos, 1), (None, -MATE_SCORE));
+                        pos.board.unmake_move(finish.unwrap(), last);
+                        pos.board.unmake_move(reply, undo);
+                    }
+                }
+                assert!(replies > 0);
+            } else {
+                assert_eq!(result(&mut pos, 1), (None, -MATE_SCORE));
+            }
+        }
+    }
+
+    #[test]
+    fn clock_uses_active_side_and_increment() {
+        let args = [
+            "wtime", "20000", "btime", "3050", "winc", "50", "binc", "200",
+        ];
+        let black = limits(&args, Color::Black);
+        assert_eq!(black.soft, Some(Duration::from_millis(200)));
+        assert_eq!(black.hard, Some(Duration::from_millis(600)));
+        let fixed = limits(&["movetime", "100"], Color::White);
+        assert_eq!(fixed.hard, Some(Duration::from_millis(95)));
+    }
+}

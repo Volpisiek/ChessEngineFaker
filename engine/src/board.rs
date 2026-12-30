@@ -374,6 +374,22 @@ impl Board {
         self.hash = undo.hash;
     }
 
+    /// An en passant target distinguishes repetitions only if a legal capture exists.
+    pub fn repetition_key(&mut self) -> u64 {
+        let Some(ep) = self.en_passant else {
+            return self.hash;
+        };
+        for &m in self.generate_moves().as_slice() {
+            if m.flags() == Move::EP
+                && let Some(undo) = self.make_generated(m)
+            {
+                self.unmake_move(m, undo);
+                return self.hash;
+            }
+        }
+        self.hash ^ KEYS[EP + ep.file() as usize]
+    }
+
     pub fn recomputed_hash(&self) -> u64 {
         let mut hash = KEYS[RIGHTS + self.castling as usize];
         if self.side == Color::Black {
