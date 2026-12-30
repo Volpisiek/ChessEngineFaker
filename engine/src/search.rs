@@ -34,6 +34,14 @@ pub const MATE_BOUND: i32 = MATE_SCORE - 2 * MAX_PLY as i32;
 pub const DEFAULT_THREADS: usize = 1;
 pub const MAX_THREADS: usize = 64;
 const MAX_HIST: i32 = 16384;
+type ContHist = [[[[i16; 64]; 6]; 64]; 6];
+
+fn new_cont_hist() -> Box<ContHist> {
+    vec![[[[0i16; 64]; 6]; 64]; 6]
+        .into_boxed_slice()
+        .try_into()
+        .expect("continuation history allocation size")
+}
 
 /// Persistent per-game search heuristics decayed across `go` calls and cleared on `ucinewgame`.
 #[derive(Clone)]
@@ -177,6 +185,7 @@ struct Search<'a> {
     previous: [Option<(usize, usize)>; MAX_PLY],
     quiet_history: [[[i16; 64]; 64]; 2],
     capture_history: [[[i16; 6]; 64]; 12],
+    cont_hist: Box<ContHist>,
     eval_stack: [i32; MAX_PLY],
     unstable: bool,
     root_depth: u8,
@@ -238,6 +247,9 @@ impl MovePicker {
         b: &Board,
         history: &[[[i16; 64]; 64]; 2],
         cap_history: &[[[i16; 6]; 64]; 12],
+        cont_hist: &ContHist,
+        prev1: Option<(usize, usize)>,
+        prev2: Option<(usize, usize)>,
     ) -> Option<Move> {
         loop {
             match self.stage {
@@ -342,7 +354,17 @@ impl MovePicker {
                     let side = b.side_to_move() as usize;
                     let moves = self.list.as_slice();
                     for (j, &m) in moves.iter().enumerate() {
-                        self.scores[j] = history[side][m.from().index()][m.to().index()] as i32;
+                        let mut score = history[side][m.from().index()][m.to().index()] as i32;
+                        let cur_p = b.piece_at(m.from()) as usize % 6;
+                        let to = m.to().index();
+                        let c1 = prev1
+                            .map(|(pp, pt)| cont_hist[pp % 6][pt][cur_p][to] as i32)
+                            .unwrap_or(0);
+                        let c2 = prev2
+                            .map(|(pp, pt)| cont_hist[pp % 6][pt][cur_p][to] as i32)
+                            .unwrap_or(0);
+                        score += (c1 + c2) / 2;
+                        self.scores[j] = score;
                     }
                     self.idx = 0;
                     self.stage = Stage::Quiet;
@@ -430,17 +452,51 @@ impl Search<'_> {
         if killers[0] != m {
             *killers = [m, killers[0]];
         }
-        self.update_history(b, m, depth, 16);
+        self.update_history(b, m, ply, depth, 16);
         if let Some((piece, to)) = self.previous[ply] {
             self.counters[piece][to] = m;
         }
     }
 
-    fn update_history(&mut self, b: &Board, m: Move, depth: u8, scale: i32) {
+    fn update_history(&mut self, b: &Board, m: Move, ply: usize, depth: u8, scale: i32) {
+        let bonus = (i32::from(depth).pow(2) * scale).clamp(-2048, 2048);
         let h =
             &mut self.quiet_history[b.side_to_move() as usize][m.from().index()][m.to().index()];
-        let bonus = (i32::from(depth).pow(2) * scale).clamp(-2048, 2048);
         update_gravity(h, bonus);
+        let cur_p = b.piece_at(m.from()) as usize;
+        if cur_p < 12 {
+            let cp = cur_p % 6;
+            let to = m.to().index();
+            if let Some((pp, pt)) = self.previous[ply] {
+                update_gravity(&mut self.cont_hist[pp % 6][pt][cp][to], bonus);
+            }
+            if ply >= 1
+                && let Some((pp, pt)) = self.previous[ply - 1]
+            {
+                update_gravity(&mut self.cont_hist[pp % 6][pt][cp][to], bonus);
+            }
+        }
+    }
+
+    #[inline]
+    fn cont_score(&self, b: &Board, m: Move, ply: usize) -> i32 {
+        let cur_p = b.piece_at(m.from()) as usize;
+        if cur_p >= 12 {
+            return 0;
+        }
+        let cp = cur_p % 6;
+        let to = m.to().index();
+        let c1 = self.previous[ply]
+            .map(|(pp, pt)| self.cont_hist[pp % 6][pt][cp][to] as i32)
+            .unwrap_or(0);
+        let c2 = if ply >= 1 {
+            self.previous[ply - 1]
+                .map(|(pp, pt)| self.cont_hist[pp % 6][pt][cp][to] as i32)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        c1 + c2
     }
 
     fn update_capture_history(&mut self, b: &Board, m: Move, depth: u8, scale: i32) {
@@ -868,7 +924,20 @@ impl Search<'_> {
         let fut_margin = (if improving { 120 } else { 85 }) * i32::from(depth);
         let pinned = if check { 0 } else { b.pinned(us) };
         let mut child = Line::NEW;
-        while let Some(m) = picker.next(b, &self.quiet_history, &self.capture_history) {
+        let prev1 = self.previous[ply];
+        let prev2 = if ply >= 1 {
+            self.previous[ply - 1]
+        } else {
+            None
+        };
+        while let Some(m) = picker.next(
+            b,
+            &self.quiet_history,
+            &self.capture_history,
+            &self.cont_hist,
+            prev1,
+            prev2,
+        ) {
             let is_quiet = !tactical(m);
             let lmp = prune
                 && (1..=3).contains(&depth)
@@ -923,7 +992,8 @@ impl Search<'_> {
                     r -= 1;
                 }
                 let hist = self.quiet_history[us as usize][m.from().index()][m.to().index()] as i32;
-                r -= hist / 4096;
+                let cont = self.cont_score(b, m, ply);
+                r -= hist / 4096 + cont / 8192;
                 r.clamp(0, i32::from(next.saturating_sub(1))) as u8
             } else {
                 0
@@ -1003,7 +1073,7 @@ impl Search<'_> {
                         if !tactical(m) {
                             self.reward(b, m, ply, depth);
                             for &earlier in &tried[..tried_count] {
-                                self.update_history(b, earlier, depth, -6);
+                                self.update_history(b, earlier, ply, depth, -6);
                             }
                         } else if m.flags() & Move::CAPTURE != 0 {
                             self.update_capture_history(b, m, depth, 16);
@@ -1084,6 +1154,7 @@ fn search_worker(
         previous: [None; MAX_PLY],
         quiet_history: initial_state.quiet_history,
         capture_history: initial_state.capture_history,
+        cont_hist: new_cont_hist(),
         eval_stack: [INF; MAX_PLY],
         unstable: false,
         root_depth: 0,
@@ -1450,6 +1521,7 @@ mod tests {
             previous: [None; MAX_PLY],
             quiet_history: [[[0; 64]; 64]; 2],
             capture_history: [[[0; 6]; 64]; 12],
+            cont_hist: new_cont_hist(),
             eval_stack: [INF; MAX_PLY],
             unstable: false,
             root_depth: 1,
@@ -1524,6 +1596,7 @@ mod tests {
             previous: [None; MAX_PLY],
             quiet_history: [[[0; 64]; 64]; 2],
             capture_history: [[[0; 6]; 64]; 12],
+            cont_hist: new_cont_hist(),
             eval_stack: [INF; MAX_PLY],
             unstable: false,
             root_depth: 1,
