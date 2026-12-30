@@ -376,10 +376,10 @@ mod tests {
             "wtime", "20000", "btime", "3050", "winc", "50", "binc", "200",
         ];
         let black = limits(&args, Color::Black);
-        assert_eq!(black.soft, Some(Duration::from_millis(185)));
+        assert_eq!(black.soft, Some(Duration::from_millis(207)));
         assert_eq!(black.hard, Some(Duration::from_millis(250)));
         let blitz = limits(&["wtime", "300000", "btime", "300000"], Color::White);
-        assert_eq!(blitz.soft, Some(Duration::from_millis(8570)));
+        assert_eq!(blitz.soft, Some(Duration::from_millis(10712)));
         assert_eq!(blitz.hard, Some(Duration::from_millis(24995)));
         let fixed = limits(&["movetime", "100"], Color::White);
         assert_eq!(fixed.hard, Some(Duration::from_millis(95)));

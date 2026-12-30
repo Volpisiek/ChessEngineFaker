@@ -31,7 +31,7 @@ impl Limits {
         } else {
             clock.map(|ms| {
                 let remaining = ms.saturating_sub(50);
-                let soft = (remaining / 35 + inc / 2).min(remaining / 2);
+                let soft = (remaining / 28 + inc / 2).min(remaining / 2);
                 let hard = (remaining / 12).max(soft).min(soft.saturating_mul(3));
                 (soft, hard)
             })
@@ -536,9 +536,14 @@ pub fn search(
             }
             radius = if radius >= 96 { 2 * INF } else { radius * 2 };
         };
+        let prev_score = previous;
         previous = score;
         if line.len > 0 {
-            ctx.unstable = depth > 1 && best != Some(line.moves[0]);
+            let move_changed = depth > 1 && best != Some(line.moves[0]);
+            let score_dropped = depth > 1
+                && prev_score.abs() < MATE_SCORE - MAX_PLY as i32
+                && score + 30 <= prev_score;
+            ctx.unstable = move_changed || score_dropped;
             best = Some(line.moves[0]);
         }
         let elapsed = ctx.start.elapsed();
@@ -550,19 +555,21 @@ pub fn search(
             elapsed,
             pv: &line.moves[..line.len],
         });
-        if line.len == 0
-            || score.abs() >= MATE_SCORE - depth as i32
-            || limits.soft.is_some_and(|t| elapsed >= t)
-        {
+        if line.len == 0 || score.abs() >= MATE_SCORE - depth as i32 {
             break;
         }
-        // Save time when the principal move has settled. Allow more work
-        // after a change, but never start a depth on the emergency reserve.
-        if limits.game_clock
-            && let Some(soft) = limits.soft
-        {
-            let budget = if ctx.unstable { soft } else { soft * 2 / 3 };
-            if elapsed + (elapsed - started) * 4 >= budget {
+        if let Some(soft) = limits.soft {
+            if limits.game_clock {
+                let budget = if ctx.unstable {
+                    let extended = soft.saturating_mul(5) / 4;
+                    limits.hard.map_or(extended, |h| extended.min(h))
+                } else {
+                    soft * 3 / 4
+                };
+                if elapsed >= budget || elapsed + (elapsed - started) * 3 >= budget {
+                    break;
+                }
+            } else if elapsed >= soft {
                 break;
             }
         }
@@ -576,10 +583,10 @@ mod tests {
     #[test]
     fn fast_clock_budgets() {
         for (ms, inc, soft) in [
-            (60000, 0, 1712),
-            (120000, 1000, 3927),
-            (180000, 0, 5141),
-            (2000, 1000, 555),
+            (60000, 0, 2141),
+            (120000, 1000, 4783),
+            (180000, 0, 6426),
+            (2000, 1000, 569),
             (40, 1000, 0),
         ] {
             let l = Limits::timed(None, None, Some(ms), inc);
@@ -633,5 +640,27 @@ mod tests {
         assert_eq!(b, original);
         assert_eq!(best, completed);
         assert!(tt.probe(b.hash()).is_some());
+    }
+
+    #[test]
+    fn avoids_v102_qc7_blunder() {
+        let mut b =
+            Board::from_fen("r3k2r/1p1b3p/2q3p1/p2Pp2B/4p3/4B3/3N1PPP/n2QR1K1 b - - 0 21").unwrap();
+        let mut tt = Table::new(4);
+        let limits = Limits {
+            depth: Some(10),
+            ..Limits::default()
+        };
+        let best = search(
+            &mut b,
+            &[],
+            &mut tt,
+            limits,
+            &AtomicBool::new(false),
+            |_| {},
+        );
+        let mv = best.expect("expected legal bestmove").to_string();
+        assert_ne!(mv, "c6c7", "regressed into v1.0.2 Qc7 blunder");
+        assert_ne!(mv, "a5a4", "returned fallback first legal move");
     }
 }
