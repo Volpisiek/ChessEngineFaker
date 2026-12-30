@@ -1,6 +1,7 @@
 use crate::{
     board::Board,
     eval::evaluate,
+    movegen::MoveList,
     see,
     tt::{Bound, Table},
     types::{Kind, Move},
@@ -102,6 +103,192 @@ struct Search<'a> {
 
 fn tactical(m: Move) -> bool {
     m.flags() & Move::CAPTURE != 0 || m.is_promotion()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    TtMove,
+    GenTactical,
+    GoodTactical,
+    Killer1,
+    Killer2,
+    Counter,
+    GenQuiet,
+    Quiet,
+    BadTactical,
+    Done,
+}
+
+/// Allocation-free staged move picker on the stack.
+/// Defers quiet generation and scoring until TT, good captures, killers, and counter fail.
+struct MovePicker {
+    stage: Stage,
+    tt_move: Move,
+    killers: [Move; 2],
+    counter: Move,
+    list: MoveList,
+    scores: [i32; 256],
+    idx: usize,
+    bad: [Move; 64],
+    bad_len: usize,
+    bad_idx: usize,
+}
+
+impl MovePicker {
+    fn new(tt_move: Move, killers: [Move; 2], counter: Move) -> Self {
+        Self {
+            stage: Stage::TtMove,
+            tt_move,
+            killers,
+            counter,
+            list: MoveList::default(),
+            scores: [0; 256],
+            idx: 0,
+            bad: [Move::EMPTY; 64],
+            bad_len: 0,
+            bad_idx: 0,
+        }
+    }
+
+    fn next(&mut self, b: &Board, history: &[[[i16; 64]; 64]; 2]) -> Option<Move> {
+        loop {
+            match self.stage {
+                Stage::TtMove => {
+                    self.stage = Stage::GenTactical;
+                    if self.tt_move != Move::EMPTY && b.is_pseudo_legal(self.tt_move) {
+                        return Some(self.tt_move);
+                    }
+                }
+                Stage::GenTactical => {
+                    self.list = b.generate_tactical();
+                    let moves = self.list.as_slice();
+                    for (j, &m) in moves.iter().enumerate() {
+                        self.scores[j] = Search::tactical_priority(b, m);
+                    }
+                    self.idx = 0;
+                    self.stage = Stage::GoodTactical;
+                }
+                Stage::GoodTactical => {
+                    let moves = self.list.as_mut_slice();
+                    let n = moves.len();
+                    if self.idx >= n {
+                        self.stage = Stage::Killer1;
+                        continue;
+                    }
+                    let mut top = self.idx;
+                    for j in self.idx + 1..n {
+                        if self.scores[j] > self.scores[top] {
+                            top = j;
+                        }
+                    }
+                    self.scores.swap(self.idx, top);
+                    moves.swap(self.idx, top);
+                    let m = moves[self.idx];
+                    self.idx += 1;
+                    if m == self.tt_move {
+                        continue;
+                    }
+                    if m.flags() & Move::CAPTURE != 0 && !m.is_promotion() {
+                        let attacker = b.piece_at(m.from()) as usize % 6;
+                        let victim = if m.flags() == Move::EP {
+                            0
+                        } else {
+                            b.piece_at(m.to()) as usize % 6
+                        };
+                        if (attacker > victim || !(8..56).contains(&m.to().index()))
+                            && see::losing(b, m)
+                        {
+                            if self.bad_len < self.bad.len() {
+                                self.bad[self.bad_len] = m;
+                                self.bad_len += 1;
+                                continue;
+                            }
+                            return Some(m);
+                        }
+                    }
+                    return Some(m);
+                }
+                Stage::Killer1 => {
+                    self.stage = Stage::Killer2;
+                    let m = self.killers[0];
+                    if m != Move::EMPTY && m != self.tt_move && !tactical(m) && b.is_pseudo_legal(m)
+                    {
+                        return Some(m);
+                    }
+                }
+                Stage::Killer2 => {
+                    self.stage = Stage::Counter;
+                    let m = self.killers[1];
+                    if m != Move::EMPTY
+                        && m != self.tt_move
+                        && m != self.killers[0]
+                        && !tactical(m)
+                        && b.is_pseudo_legal(m)
+                    {
+                        return Some(m);
+                    }
+                }
+                Stage::Counter => {
+                    self.stage = Stage::GenQuiet;
+                    let m = self.counter;
+                    if m != Move::EMPTY
+                        && m != self.tt_move
+                        && m != self.killers[0]
+                        && m != self.killers[1]
+                        && !tactical(m)
+                        && b.is_pseudo_legal(m)
+                    {
+                        return Some(m);
+                    }
+                }
+                Stage::GenQuiet => {
+                    self.list = b.generate_quiets();
+                    let side = b.side_to_move() as usize;
+                    let moves = self.list.as_slice();
+                    for (j, &m) in moves.iter().enumerate() {
+                        self.scores[j] = history[side][m.from().index()][m.to().index()] as i32;
+                    }
+                    self.idx = 0;
+                    self.stage = Stage::Quiet;
+                }
+                Stage::Quiet => {
+                    let moves = self.list.as_mut_slice();
+                    let n = moves.len();
+                    if self.idx >= n {
+                        self.stage = Stage::BadTactical;
+                        continue;
+                    }
+                    let mut top = self.idx;
+                    for j in self.idx + 1..n {
+                        if self.scores[j] > self.scores[top] {
+                            top = j;
+                        }
+                    }
+                    self.scores.swap(self.idx, top);
+                    moves.swap(self.idx, top);
+                    let m = moves[self.idx];
+                    self.idx += 1;
+                    if m == self.tt_move
+                        || m == self.killers[0]
+                        || m == self.killers[1]
+                        || m == self.counter
+                    {
+                        continue;
+                    }
+                    return Some(m);
+                }
+                Stage::BadTactical => {
+                    if self.bad_idx < self.bad_len {
+                        let m = self.bad[self.bad_idx];
+                        self.bad_idx += 1;
+                        return Some(m);
+                    }
+                    self.stage = Stage::Done;
+                }
+                Stage::Done => return None,
+            }
+        }
+    }
 }
 
 fn first_legal(board: &mut Board, moves: &[Move]) -> Option<Move> {
@@ -509,18 +696,11 @@ impl Search<'_> {
                 return Some(beta);
             }
         }
-        let mut list = b.generate_moves();
-        let hint = entry.map(|e| e.best).filter(|&m| m != Move::EMPTY);
-        let moves = list.as_mut_slice();
-        let n = moves.len();
-        // A TT cutoff often makes scoring the other moves unnecessary.
-        let tt_first = hint.and_then(|m| moves[..n].iter().position(|&x| x == m));
-        if let Some(i) = tt_first {
-            moves.swap(0, i);
-        }
-        let score_from = usize::from(tt_first.is_some());
-        let mut scores = [0; 256];
-        let mut scored = false;
+        let hint = entry.map(|e| e.best).unwrap_or(Move::EMPTY);
+        let counter = self.previous[ply]
+            .map(|(piece, to)| self.counters[piece][to])
+            .unwrap_or(Move::EMPTY);
+        let mut picker = MovePicker::new(hint, self.killers[ply], counter);
         let mut legal = 0;
         let mut pruned = false;
         let mut tried = [Move::EMPTY; 32];
@@ -529,45 +709,7 @@ impl Search<'_> {
         let lmp_limit = 3 + usize::from(depth).pow(2);
         let pinned = if check { 0 } else { b.pinned(us) };
         let mut child = Line::NEW;
-        for i in 0..n {
-            let m = loop {
-                if i >= score_from {
-                    if !scored {
-                        for j in i..n {
-                            scores[j] = self.priority(b, moves[j], ply);
-                        }
-                        scored = true;
-                    }
-                    let mut top = i;
-                    for j in i + 1..n {
-                        if scores[j] > scores[top] {
-                            top = j;
-                        }
-                    }
-                    scores.swap(i, top);
-                    moves.swap(i, top);
-                }
-                let cand = moves[i];
-                if i >= score_from
-                    && scores[i] >= 50_000
-                    && cand.flags() & Move::CAPTURE != 0
-                    && !cand.is_promotion()
-                {
-                    let attacker = b.piece_at(cand.from()) as usize % 6;
-                    let victim = if cand.flags() == Move::EP {
-                        0
-                    } else {
-                        b.piece_at(cand.to()) as usize % 6
-                    };
-                    if (attacker > victim || !(8..56).contains(&cand.to().index()))
-                        && see::losing(b, cand)
-                    {
-                        scores[i] -= 100_000;
-                        continue;
-                    }
-                }
-                break cand;
-            };
+        while let Some(m) = picker.next(b, &self.quiet_history) {
             let is_quiet = !tactical(m);
             let lmp = prune
                 && (1..=3).contains(&depth)
