@@ -8,12 +8,24 @@ use crate::{
 };
 use std::{
     sync::{
-        Mutex,
+        LazyLock, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
+
+static LMR: LazyLock<[[u8; 64]; 64]> = LazyLock::new(|| {
+    let mut table = [[0u8; 64]; 64];
+    for (d, row) in table.iter_mut().enumerate().skip(3) {
+        for (m, cell) in row.iter_mut().enumerate().skip(2) {
+            *cell = (0.75 + (d as f64).ln() * (m as f64).ln() / 2.25)
+                .floor()
+                .max(0.0) as u8;
+        }
+    }
+    table
+});
 
 pub const MATE_SCORE: i32 = 30000;
 const INF: i32 = 32000;
@@ -703,6 +715,7 @@ impl Search<'_> {
         check: bool,
         allow_null: bool,
         plies_from_null: usize,
+        cut_node: bool,
         pv: &mut Line,
     ) -> Option<i32> {
         if self.interrupted() {
@@ -790,8 +803,18 @@ impl Search<'_> {
         {
             let ep = b.make_null();
             self.previous[ply + 1] = None;
-            let result =
-                self.negamax::<false>(b, depth - 3, ply + 1, -beta, 1 - beta, false, false, 0, pv);
+            let result = self.negamax::<false>(
+                b,
+                depth - 3,
+                ply + 1,
+                -beta,
+                1 - beta,
+                false,
+                false,
+                0,
+                !cut_node,
+                pv,
+            );
             b.unmake_null(ep);
             let null_score = -result?;
             self.draw_path[ply] |= self.draw_path[ply + 1];
@@ -848,16 +871,38 @@ impl Search<'_> {
             self.previous[ply + 1] = Some((b.piece_at(m.to()) as usize, m.to().index()));
             let next = depth.saturating_sub(1);
             let next_null = plies_from_null.saturating_add(1);
-            let reduce = depth >= 3
+            let is_killer_or_counter = self.killers[ply].contains(&m)
+                || self.previous[ply].is_some_and(|(piece, to)| self.counters[piece][to] == m);
+            let can_lmr = depth >= 3
                 && ply != 0
-                && (!PV || depth >= 5)
-                && alpha.abs() < MATE_BOUND
-                && legal >= 4
-                && !check
+                && legal >= 3
                 && is_quiet
                 && m.flags() != Move::CASTLE
-                && !self.killers[ply].contains(&m)
-                && !gives_chk;
+                && !check
+                && alpha.abs() < MATE_BOUND;
+            let reduction = if can_lmr {
+                let mut r = LMR[usize::from(depth).min(63)][legal.min(63)] as i32;
+                if PV {
+                    r -= 1;
+                }
+                if !improving {
+                    r += 1;
+                }
+                if cut_node {
+                    r += 1;
+                }
+                if gives_chk {
+                    r -= 1;
+                }
+                if is_killer_or_counter {
+                    r -= 1;
+                }
+                let hist = self.quiet_history[us as usize][m.from().index()][m.to().index()] as i32;
+                r -= hist / 4096;
+                r.clamp(0, i32::from(next.saturating_sub(1))) as u8
+            } else {
+                0
+            };
             // PVS: scout later moves, verifying reduced fail-highs at full depth.
             // Keep cancellation inside the closure until the board is restored.
             let result = (|| {
@@ -871,14 +916,10 @@ impl Search<'_> {
                         gives_chk,
                         true,
                         next_null,
+                        if PV { false } else { !cut_node },
                         &mut child,
                     )?);
                 }
-                let reduction = if reduce && !PV && depth >= 5 && legal >= 9 {
-                    2
-                } else {
-                    u8::from(reduce)
-                };
                 let mut score = -self.negamax::<false>(
                     b,
                     next - reduction,
@@ -888,9 +929,10 @@ impl Search<'_> {
                     gives_chk,
                     true,
                     next_null,
+                    true,
                     &mut child,
                 )?;
-                if reduce && score > alpha {
+                if reduction > 0 && score > alpha {
                     score = -self.negamax::<false>(
                         b,
                         next,
@@ -900,6 +942,7 @@ impl Search<'_> {
                         gives_chk,
                         true,
                         next_null,
+                        !cut_node,
                         &mut child,
                     )?;
                 }
@@ -913,6 +956,7 @@ impl Search<'_> {
                         gives_chk,
                         true,
                         next_null,
+                        false,
                         &mut child,
                     )?;
                 }
@@ -1074,6 +1118,7 @@ fn search_worker(
                 root_check,
                 true,
                 usize::MAX,
+                false,
                 &mut line,
             ) else {
                 break 'iteration;
@@ -1461,7 +1506,18 @@ mod tests {
             poll_mask: 63,
         };
         let chk = b.in_check(b.side_to_move());
-        let _ = ctx.negamax::<true>(&mut b, 0, 1, -1000, 1000, chk, true, usize::MAX, &mut line);
+        let _ = ctx.negamax::<true>(
+            &mut b,
+            0,
+            1,
+            -1000,
+            1000,
+            chk,
+            true,
+            usize::MAX,
+            false,
+            &mut line,
+        );
         assert!(tt.probe(b.hash()).is_none());
     }
 
