@@ -118,8 +118,7 @@ impl Search<'_> {
             } else {
                 0
             };
-            let base = if see::losing(b, m) { -50_000 } else { 50_000 };
-            return base + victim * 100 - attacker * 10 + promo * 125;
+            return 50_000 + victim * 100 - attacker * 10 + promo * 125;
         }
         let [first, second] = self.killers[ply];
         if m == first {
@@ -273,14 +272,19 @@ impl Search<'_> {
         if reverse_futility && safe_push {
             return Some(beta);
         }
-        let mut list = if quiet && safe_push {
+        let mut list = if quiet {
             b.generate_tactical()
         } else {
             b.generate_moves()
         };
         if quiet {
             if !safe_push && first_legal(b, list.as_slice()).is_none() {
-                return Some(0);
+                let all = b.generate_moves();
+                return Some(if first_legal(b, all.as_slice()).is_none() {
+                    0
+                } else {
+                    static_eval
+                });
             }
             best = static_eval;
             if best >= beta {
@@ -314,16 +318,7 @@ impl Search<'_> {
         }
         let hint = entry.map(|e| e.best);
         let moves = list.as_mut_slice();
-        let mut n = moves.len();
-        if quiet && !safe_push {
-            n = 0;
-            for i in 0..moves.len() {
-                if tactical(moves[i]) {
-                    moves.swap(i, n);
-                    n += 1;
-                }
-            }
-        }
+        let n = moves.len();
         if n == 0 && quiet {
             return Some(best);
         }
@@ -334,32 +329,60 @@ impl Search<'_> {
         }
         let score_from = usize::from(tt_first.is_some());
         let mut scores = [0; 256];
+        let mut scored = false;
         let mut legal = 0;
         let mut tried = [EMPTY; 32];
         let mut tried_count = 0;
         let mut quiet_count = 0;
         let lmp_limit = 3 + usize::from(depth).pow(2);
         for i in 0..n {
-            if i >= score_from {
-                if i == score_from {
-                    for j in i..n {
-                        scores[j] = self.priority(b, moves[j], ply);
+            let m = loop {
+                if i >= score_from {
+                    if !scored {
+                        for j in i..n {
+                            scores[j] = self.priority(b, moves[j], ply);
+                        }
+                        scored = true;
+                    }
+                    let mut top = i;
+                    for j in i + 1..n {
+                        if scores[j] > scores[top] {
+                            top = j;
+                        }
+                    }
+                    scores.swap(i, top);
+                    moves.swap(i, top);
+                }
+                let cand = moves[i];
+                if i >= score_from
+                    && scores[i] >= 50_000
+                    && cand.flags() & Move::CAPTURE != 0
+                    && !cand.is_promotion()
+                {
+                    let attacker = b.piece_at(cand.from()) as usize % 6;
+                    let victim = if cand.flags() == Move::EP {
+                        0
+                    } else {
+                        b.piece_at(cand.to()) as usize % 6
+                    };
+                    if (attacker > victim || !(8..56).contains(&cand.to().index()))
+                        && see::losing(b, cand)
+                    {
+                        if quiet {
+                            scores[i] = -100_000;
+                            break cand;
+                        }
+                        scores[i] -= 100_000;
+                        continue;
                     }
                 }
-                let mut top = i;
-                for j in i + 1..n {
-                    if scores[j] > scores[top] {
-                        top = j;
-                    }
-                }
-                scores.swap(i, top);
-                moves.swap(i, top);
-            }
-            let m = moves[i];
+                break cand;
+            };
             let is_quiet = !tactical(m);
             // The TT move bypasses scoring. Never filter check evasions.
             if quiet
                 && m.flags() & Move::CAPTURE != 0
+                && !m.is_promotion()
                 && (if i < score_from {
                     see::losing(b, m)
                 } else {

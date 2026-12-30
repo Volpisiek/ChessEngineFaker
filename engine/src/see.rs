@@ -117,6 +117,9 @@ pub(crate) fn losing(b: &Board, m: Move) -> bool {
     // Only the sign matters during search. Stop when taking back even
     // the entire last attacker cannot change the result. Ties favor us.
     let mut occ = b.occupied().0 & !(1 << m.from().index()) & !(1 << to.index());
+    if m.flags() == Move::EP {
+        occ &= !(1 << (to.index() ^ 8));
+    }
     let mut side = b.side_to_move().other();
     let mut losing = false;
     while let Some((next, kind)) = least_attacker(b, to, side, occ) {
@@ -181,6 +184,8 @@ mod tests {
         verify("2k5/8/2p5/3p4/4Q3/8/8/2R3K1 w - - 0 1", "e4d5", 100);
         verify("8/8/4k3/3p4/4Q3/8/8/3R2K1 w - - 0 1", "e4d5", 100);
         verify("6k1/8/8/3pP3/8/8/6K1/3r4 w - d6 0 1", "e5d6", 0);
+        verify("3rk3/8/8/3pP3/8/8/6K1/8 w - d6 0 1", "e5d6", 0);
+        verify("3rk3/8/8/3pP3/8/8/3R2K1/8 w - d6 0 1", "e5d6", 100);
         verify("1r2k3/P7/8/8/8/8/8/4K3 w - - 0 1", "a7b8q", 1300);
     }
 }
