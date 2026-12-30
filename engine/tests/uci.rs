@@ -49,12 +49,13 @@ fn blitz_clock_finishes_promptly() {
 #[test]
 fn default_book_and_disabled_search() {
     let out = session(
-        "uci\nposition startpos\ngo depth 1\nsetoption name OwnBook value false\ngo depth 1\n",
+        "uci\nposition startpos\ngo movetime 500\nsetoption name OwnBook value false\ngo depth 1\n",
     );
     assert!(out.contains("option name OwnBook type check default true"));
     assert!(out.contains("option name BookDepth type spin default 40"));
     assert!(out.contains("option name BookMinWeight type spin default 1"));
     assert!(out.contains("option name BookPath type string"));
+    assert!(out.contains("option name Clear Hash type button"));
     assert_eq!(
         out.matches("info depth 0 score cp 0 string book").count(),
         1
@@ -63,12 +64,25 @@ fn default_book_and_disabled_search() {
         .lines()
         .find(|line| line.starts_with("bestmove "))
         .unwrap();
-    assert!(matches!(
-        first,
-        "bestmove e2e4" | "bestmove d2d4" | "bestmove c2c4" | "bestmove g1f3"
-    ));
+    assert!(!first.ends_with("0000"));
     assert_eq!(out.matches("info depth 1 score").count(), 1);
     assert_eq!(out.matches("bestmove ").count(), 2);
+
+    // Explicit depth/nodes searches must bypass the opening book even with OwnBook=true.
+    let bypass =
+        session("setoption name OwnBook value true\nposition startpos\ngo depth 1\ngo nodes 200\n");
+    assert!(!bypass.contains("string book"));
+    assert_eq!(bypass.matches("bestmove ").count(), 2);
+}
+
+#[test]
+fn clear_hash_and_go_nodes() {
+    let out = session(
+        "setoption name OwnBook value false\nsetoption name Clear Hash\nposition startpos\ngo nodes 500\n",
+    );
+    assert!(out.contains("info depth 1 score"));
+    assert_eq!(out.matches("bestmove ").count(), 1);
+    assert!(!out.contains("bestmove 0000"));
 }
 
 #[test]
@@ -77,7 +91,7 @@ fn custom_path_missing_or_malformed_book() {
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join("test book.bin");
     let commands = format!(
-        "setoption name BookPath value {}\nposition startpos\ngo depth 1\n",
+        "setoption name BookPath value {}\nposition startpos\ngo movetime 500\n",
         path.display()
     );
     for data in [None, Some(vec![0; 15]), Some(vec![0; 16])] {

@@ -114,15 +114,22 @@ impl Board {
             }
             _ => return Err("invalid en passant square"),
         };
-        let mut counter = || {
-            fields
-                .next()
-                .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|s| s.parse::<u32>().ok())
-                .ok_or("invalid move counter")
+        let (halfmove, fullmove) = match fields.next() {
+            None => (0, 1),
+            Some(hm) => {
+                let parse_num = |s: &str| {
+                    Some(s)
+                        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+                        .and_then(|s| s.parse::<u32>().ok())
+                };
+                let h = parse_num(hm).ok_or("invalid move counter")?;
+                let f = fields
+                    .next()
+                    .and_then(parse_num)
+                    .ok_or("invalid move counter")?;
+                (h, f)
+            }
         };
-        let halfmove = counter()?;
-        let fullmove = counter()?;
         if fullmove == 0 || fields.next().is_some() {
             return Err("invalid fullmove or extra field");
         }
@@ -514,5 +521,13 @@ mod tests {
         ] {
             assert!(Board::from_fen(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn four_field_fen_defaults_counters() {
+        let b = Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -").unwrap();
+        assert_eq!(b.halfmove(), 0);
+        assert_eq!(b.fullmove(), 1);
+        assert_eq!(b.to_fen(), START_FEN);
     }
 }

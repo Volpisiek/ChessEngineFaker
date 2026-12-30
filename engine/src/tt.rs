@@ -1,7 +1,4 @@
-use crate::{
-    search::{MATE_SCORE, MAX_PLY},
-    types::Move,
-};
+use crate::{search::MATE_BOUND, types::Move};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 pub const DEFAULT_MB: usize = 64;
@@ -58,7 +55,7 @@ const _: () = assert!(size_of::<AtomicEntry>() == 16);
 const _: () = assert!(size_of::<Bucket>() == 64);
 
 fn adjust_mate(score: i32, offset: i32) -> i32 {
-    if score.abs() >= MATE_SCORE - MAX_PLY as i32 {
+    if score.abs() >= MATE_BOUND {
         score + score.signum() * offset
     } else {
         score
@@ -236,7 +233,7 @@ impl Table {
 
         let target = if let Some(idx) = empty_idx {
             idx
-        } else if depth == 0 && victim_priority > 4 {
+        } else if depth == 0 && victim_priority > 0 {
             return;
         } else {
             victim_idx
@@ -349,11 +346,17 @@ mod tests {
     fn mate_distance_both_signs() {
         let t = Table::new(1);
         for sign in [1, -1] {
-            t.store(7, M, sign * (MATE_SCORE - 9), 5, Bound::Exact, 6);
+            t.store(7, M, sign * (MATE_BOUND + 50), 5, Bound::Exact, 6);
             let e = t.probe(7).unwrap();
-            assert_eq!(e.score(6), sign * (MATE_SCORE - 9));
-            assert_eq!(e.score(2), sign * (MATE_SCORE - 5));
+            assert_eq!(e.score(6), sign * (MATE_BOUND + 50));
+            assert_eq!(e.score(2), sign * (MATE_BOUND + 54));
         }
+        // Mate stored at root must not degrade below mate threshold at ply 120.
+        let mate_in_5 = 30000 - 10;
+        t.store(99, M, mate_in_5, 10, Bound::Exact, 0);
+        let e = t.probe(99).unwrap();
+        assert_eq!(e.score(120), mate_in_5 - 120);
+        assert!(e.score(120) >= MATE_BOUND);
     }
 
     #[test]

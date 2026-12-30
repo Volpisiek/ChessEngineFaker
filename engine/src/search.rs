@@ -14,12 +14,14 @@ use std::{
 pub const MATE_SCORE: i32 = 30000;
 const INF: i32 = 32000;
 pub const MAX_PLY: usize = 128;
+pub const MATE_BOUND: i32 = MATE_SCORE - 2 * MAX_PLY as i32;
 pub const DEFAULT_THREADS: usize = 1;
 pub const MAX_THREADS: usize = 64;
 
 #[derive(Clone, Copy, Default)]
 pub struct Limits {
     pub depth: Option<u8>,
+    pub nodes: Option<u64>,
     pub soft: Option<Duration>,
     pub hard: Option<Duration>,
     pub game_clock: bool,
@@ -28,18 +30,22 @@ pub struct Limits {
 impl Limits {
     pub fn timed(depth: Option<u8>, movetime: Option<u64>, clock: Option<u64>, inc: u64) -> Self {
         let budget = if let Some(ms) = movetime {
-            let hard = ms.saturating_sub((ms / 20).min(10));
+            let hard = ms.saturating_sub((ms / 20).min(10)).max(u64::from(ms > 0));
             Some((hard - hard / 10, hard))
         } else {
             clock.map(|ms| {
                 let remaining = ms.saturating_sub(50);
-                let soft = (remaining / 28 + inc / 2).min(remaining / 2);
-                let hard = (remaining / 12).max(soft).min(soft.saturating_mul(3));
+                let soft = (remaining / 28 + inc * 3 / 4).min(remaining / 2);
+                let hard = (remaining / 12)
+                    .max(soft)
+                    .min(soft.saturating_mul(3))
+                    .max(u64::from(ms > 0));
                 (soft, hard)
             })
         };
         Self {
             depth,
+            nodes: None,
             game_clock: movetime.is_none() && clock.is_some(),
             soft: budget.map(|(s, _)| Duration::from_millis(s)),
             hard: budget.map(|(_, h)| Duration::from_millis(h)),
@@ -159,24 +165,35 @@ impl Search<'_> {
         *h = (*h as i32 + bonus - bonus.abs() * (*h as i32) / 16384) as i16;
     }
 
-    fn repeated(&self, ply: usize, halfmove: u32) -> bool {
-        let min_halfmove = if ply == 0 { 8 } else { 4 };
-        if halfmove < min_halfmove {
+    fn repeated(&self, ply: usize, halfmove: u32, plies_from_null: usize) -> bool {
+        let limit = (halfmove as usize).min(plies_from_null);
+        if limit < 4 {
             return false;
         }
-        let mut matches = self.path[..ply]
+        let target = self.path[ply];
+        let mut history_hits = 0usize;
+        for (idx, &key) in self.path[..ply]
             .iter()
             .rev()
             .chain(self.history.iter().rev())
-            .take(halfmove as usize)
+            .take(limit)
+            .enumerate()
             .skip(1)
             .step_by(2)
-            .filter(|&&key| key == self.path[ply]);
-        if ply == 0 {
-            matches.nth(1).is_some()
-        } else {
-            matches.next().is_some()
+        {
+            if key == target {
+                if idx < ply {
+                    // 2-fold repetition strictly inside the search tree.
+                    return true;
+                }
+                history_hits += 1;
+                if history_hits >= 2 {
+                    // Full 3-fold repetition against pre-root game history.
+                    return true;
+                }
+            }
         }
+        false
     }
 
     #[inline]
@@ -200,22 +217,22 @@ impl Search<'_> {
         {
             return true;
         }
+        if self.root_depth <= 1 {
+            return false;
+        }
+        if let Some(max_nodes) = self.limits.nodes {
+            let total = self
+                .shared_nodes
+                .map(|n| n.load(Ordering::Relaxed))
+                .unwrap_or(self.nodes);
+            if total >= max_nodes {
+                return true;
+            }
+        }
         if self.thread_id != 0 {
             return false;
         }
-        let elapsed = self.start.elapsed();
-        // Allow a small extension if the root move changed. Never spend the
-        // full emergency reserve waiting for an unexpectedly expensive depth.
-        self.limits.hard.is_some_and(|t| elapsed >= t)
-            || (self.limits.game_clock
-                && self.limits.soft.is_some_and(|t| {
-                    let extra = if self.unstable {
-                        t / 10
-                    } else {
-                        Duration::ZERO
-                    };
-                    elapsed >= t + extra
-                }))
+        self.limits.hard.is_some_and(|t| self.start.elapsed() >= t)
     }
 
     // Depth zero enters quiescence. In check all evasions must be searched.
@@ -229,6 +246,7 @@ impl Search<'_> {
         mut alpha: i32,
         beta: i32,
         allow_null: bool,
+        plies_from_null: usize,
         pv: &mut Line,
     ) -> Option<i32> {
         if self.interrupted() {
@@ -247,7 +265,7 @@ impl Search<'_> {
         let original_alpha = alpha;
         let key = b.hash();
         let pv_node = beta - alpha > 1;
-        if b.halfmove() >= 100 || self.repeated(ply, b.halfmove()) {
+        if ply > 0 && (b.halfmove() >= 100 || self.repeated(ply, b.halfmove(), plies_from_null)) {
             if check {
                 let moves = b.generate_moves();
                 if first_legal(b, moves.as_slice()).is_none() {
@@ -259,7 +277,8 @@ impl Search<'_> {
         }
         let entry = self.tt.probe(key);
         // Internal iterative reduction when no hash move can guide the search.
-        let depth = depth - u8::from(depth >= 4 && entry.is_none() && !check);
+        let depth =
+            depth - u8::from(depth >= 4 && entry.is_none_or(|e| e.best == Move::EMPTY) && !check);
         // Search PV nodes explicitly to reconstruct the line. Avoid reusing
         // bounds close to a fifty-move draw where the clock affects the result.
         if !pv_node
@@ -280,11 +299,8 @@ impl Search<'_> {
             }
             return Some(if check { 0 } else { evaluate(b) });
         }
-        let prune = !pv_node
-            && !check
-            && non_pawns != 0
-            && beta.abs() < MATE_SCORE - MAX_PLY as i32
-            && b.halfmove() < 90;
+        let prune =
+            !pv_node && !check && non_pawns != 0 && beta.abs() < MATE_BOUND && b.halfmove() < 90;
         let static_eval = if quiet || prune { evaluate(b) } else { 0 };
         let safe_push = (quiet || (prune && static_eval >= beta)) && b.safe_pawn_push();
         if quiet && safe_push && static_eval >= beta {
@@ -333,9 +349,11 @@ impl Search<'_> {
         {
             let ep = b.make_null();
             self.previous[ply + 1] = None;
-            let result = self.negamax(b, depth - 3, ply + 1, -beta, 1 - beta, false, &mut child);
+            let result = self.negamax(b, depth - 3, ply + 1, -beta, 1 - beta, false, 0, &mut child);
             b.unmake_null(ep);
-            if -result? >= beta {
+            let null_score = -result?;
+            self.draw_path[ply] |= self.draw_path[ply + 1];
+            if null_score >= beta {
                 return Some(beta);
             }
         }
@@ -354,6 +372,7 @@ impl Search<'_> {
         let mut scores = [0; 256];
         let mut scored = false;
         let mut legal = 0;
+        let mut pruned = false;
         let mut tried = [Move::EMPTY; 32];
         let mut tried_count = 0;
         let mut quiet_count = 0;
@@ -412,6 +431,7 @@ impl Search<'_> {
                     scores[i] < 0
                 })
             {
+                pruned = true;
                 continue;
             }
             let lmp = prune
@@ -430,7 +450,7 @@ impl Search<'_> {
             let delta = quiet
                 && !m.is_promotion()
                 && non_pawns != 0
-                && alpha.abs() < MATE_SCORE - MAX_PLY as i32
+                && alpha.abs() < MATE_BOUND
                 && static_eval
                     + 200
                     + if m.flags() == Move::EP {
@@ -444,16 +464,18 @@ impl Search<'_> {
             };
             if (lmp || futility || delta) && !b.in_check(us.other()) {
                 b.unmake_move(m, undo);
+                pruned = true;
                 continue;
             }
             legal += 1;
             quiet_count += usize::from(is_quiet);
             self.previous[ply + 1] = Some((b.piece_at(m.to()) as usize, m.to().index()));
             let next = depth.saturating_sub(1);
+            let next_null = plies_from_null.saturating_add(1);
             let reduce = depth >= 3
                 && ply != 0
                 && (!pv_node || depth >= 5)
-                && alpha.abs() < MATE_SCORE - MAX_PLY as i32
+                && alpha.abs() < MATE_BOUND
                 && legal >= 4
                 && !check
                 && is_quiet
@@ -471,6 +493,7 @@ impl Search<'_> {
                         -beta,
                         -alpha,
                         true,
+                        next_null,
                         &mut child,
                     )?);
                 }
@@ -486,14 +509,32 @@ impl Search<'_> {
                     -alpha - 1,
                     -alpha,
                     true,
+                    next_null,
                     &mut child,
                 )?;
                 if reduce && score > alpha {
-                    score =
-                        -self.negamax(b, next, ply + 1, -alpha - 1, -alpha, true, &mut child)?;
+                    score = -self.negamax(
+                        b,
+                        next,
+                        ply + 1,
+                        -alpha - 1,
+                        -alpha,
+                        true,
+                        next_null,
+                        &mut child,
+                    )?;
                 }
-                if score > alpha && score < beta {
-                    score = -self.negamax(b, next, ply + 1, -beta, -alpha, true, &mut child)?;
+                if score > alpha && pv_node {
+                    score = -self.negamax(
+                        b,
+                        next,
+                        ply + 1,
+                        -beta,
+                        -alpha,
+                        true,
+                        next_null,
+                        &mut child,
+                    )?;
                 }
                 Some(score)
             })();
@@ -523,17 +564,31 @@ impl Search<'_> {
         if best == -INF {
             best = if check { mate } else { 0 };
         }
-        if pv.len > 0 && !self.draw_path[ply] && b.halfmove() + u32::from(depth) < 100 {
-            let bound = if best <= original_alpha {
+        let final_score = if pruned && best < original_alpha {
+            original_alpha
+        } else {
+            best
+        };
+        if depth > 0 && !self.draw_path[ply] && b.halfmove() + u32::from(depth) < 100 {
+            let bound = if final_score <= original_alpha {
                 Bound::UpperBound
-            } else if best >= beta {
+            } else if final_score >= beta {
                 Bound::LowerBound
             } else {
                 Bound::Exact
             };
-            self.tt.store(key, pv.moves[0], best, depth, bound, ply);
+            let tt_move = if bound == Bound::UpperBound {
+                Move::EMPTY
+            } else if pv.len > 0 {
+                pv.moves[0]
+            } else {
+                Move::EMPTY
+            };
+            if bound == Bound::UpperBound || tt_move != Move::EMPTY {
+                self.tt.store(key, tt_move, final_score, depth, bound, ply);
+            }
         }
-        Some(best)
+        Some(final_score)
     }
 }
 
@@ -590,7 +645,7 @@ fn search_worker(
         let started = ctx.start.elapsed();
         let mut line = Line::NEW;
         ctx.root_depth = depth;
-        let mut radius = if depth >= 5 && previous.abs() < MATE_SCORE - MAX_PLY as i32 {
+        let mut radius = if depth >= 5 && previous.abs() < MATE_BOUND {
             base_radius
         } else {
             2 * INF
@@ -598,13 +653,24 @@ fn search_worker(
         let score = loop {
             if stop.load(Ordering::Relaxed)
                 || extra_stop.is_some_and(|s| s.load(Ordering::Relaxed))
-                || (thread_id == 0 && limits.hard.is_some_and(|t| ctx.start.elapsed() >= t))
+                || (depth > 1
+                    && thread_id == 0
+                    && limits.hard.is_some_and(|t| ctx.start.elapsed() >= t))
+                || (depth > 1
+                    && limits.nodes.is_some_and(|max| {
+                        shared_nodes
+                            .map(|n| n.load(Ordering::Relaxed))
+                            .unwrap_or(ctx.nodes)
+                            >= max
+                    }))
             {
                 break 'iteration;
             }
             let alpha = (previous - radius).max(-INF);
             let beta = (previous + radius).min(INF);
-            let Some(value) = ctx.negamax(board, depth, 0, alpha, beta, true, &mut line) else {
+            let Some(value) =
+                ctx.negamax(board, depth, 0, alpha, beta, true, usize::MAX, &mut line)
+            else {
                 break 'iteration;
             };
             if value > alpha && value < beta {
@@ -616,9 +682,8 @@ fn search_worker(
         previous = score;
         if line.len > 0 {
             let move_changed = depth > 1 && best != Some(line.moves[0]);
-            let score_dropped = depth > 1
-                && prev_score.abs() < MATE_SCORE - MAX_PLY as i32
-                && score + 30 <= prev_score;
+            let score_dropped =
+                depth > 1 && prev_score.abs() < MATE_BOUND && score + 30 <= prev_score;
             ctx.unstable = move_changed || score_dropped;
             best = Some(line.moves[0]);
         }
@@ -694,6 +759,7 @@ pub fn search_smp(
     let total_nodes = AtomicU64::new(0);
     let helper_limits = Limits {
         depth: limits.depth,
+        nodes: limits.nodes,
         ..Limits::default()
     };
     let root_board = board.clone();
@@ -742,17 +808,14 @@ mod tests {
     fn fast_clock_budgets() {
         for (ms, inc, soft) in [
             (60000, 0, 2141),
-            (120000, 1000, 4783),
+            (120000, 1000, 5033),
             (180000, 0, 6426),
-            (2000, 1000, 569),
+            (2000, 1000, 819),
             (40, 1000, 0),
         ] {
             let l = Limits::timed(None, None, Some(ms), inc);
             assert_eq!(l.soft, Some(Duration::from_millis(soft)));
-            assert!(
-                l.hard >= l.soft
-                    && l.hard.unwrap().as_millis() <= u128::from(ms.saturating_sub(50))
-            );
+            assert!(l.hard >= l.soft && l.hard.unwrap().as_millis() <= u128::from(ms.max(1)));
         }
     }
 
@@ -842,5 +905,106 @@ mod tests {
             .expect("expected legal bestmove");
         assert_eq!(b, original);
         assert!(b.make_move(best).is_some());
+    }
+
+    #[test]
+    fn repeated_respects_null_and_history_3fold() {
+        let b = Board::from_fen(crate::board::START_FEN).unwrap();
+        let tt = Table::new(1);
+        let mut ctx = Search {
+            start: Instant::now(),
+            limits: Limits::default(),
+            stop: &AtomicBool::new(false),
+            extra_stop: None,
+            shared_nodes: None,
+            reported_nodes: 0,
+            thread_id: 0,
+            nodes: 0,
+            history: &[0xAAA, 0x111, 0x222, 0x333, 0x444],
+            path: [0; MAX_PLY],
+            tt: &tt,
+            killers: [[Move::EMPTY; 2]; MAX_PLY],
+            counters: [[Move::EMPTY; 64]; 12],
+            previous: [None; MAX_PLY],
+            quiet_history: [[[0; 64]; 64]; 2],
+            unstable: false,
+            root_depth: 1,
+            draw_path: [false; MAX_PLY],
+            poll_mask: 63,
+        };
+        ctx.path[0] = 0xBBB;
+        ctx.path[1] = 0xCCC;
+        ctx.path[2] = 0xAAA;
+        // Across null move (plies_from_null = 0), must not trigger repetition.
+        assert!(!ctx.repeated(2, 10, 0));
+        // Single pre-root history hit is only 2-fold (must NOT draw).
+        assert!(!ctx.repeated(2, 10, 10));
+        // 2-fold strictly inside search tree draws.
+        ctx.path[4] = 0xBBB;
+        assert!(ctx.repeated(4, 10, 10));
+        let _ = b.hash();
+    }
+
+    #[test]
+    fn tiny_clock_and_movetime_zero_complete_depth_1() {
+        let mut b = Board::from_fen(crate::board::START_FEN).unwrap();
+        let tt = Table::new(1);
+        for limits in [
+            Limits::timed(None, Some(0), None, 0),
+            Limits::timed(None, None, Some(10), 0),
+        ] {
+            let mut max_d = 0;
+            let best = search(&mut b, &[], &tt, limits, &AtomicBool::new(false), |i| {
+                max_d = max_d.max(i.depth);
+            });
+            assert!(best.is_some());
+            assert!(max_d >= 1);
+        }
+    }
+
+    #[test]
+    fn nodes_limit_stops_search() {
+        let mut b = Board::from_fen(crate::board::START_FEN).unwrap();
+        let tt = Table::new(1);
+        let limits = Limits {
+            nodes: Some(500),
+            ..Limits::default()
+        };
+        let mut last_depth = 0;
+        let best = search(&mut b, &[], &tt, limits, &AtomicBool::new(false), |i| {
+            last_depth = i.depth;
+        });
+        assert!(best.is_some());
+        assert!((1..12).contains(&last_depth));
+    }
+
+    #[test]
+    fn qsearch_does_not_store_and_upper_preserves_best() {
+        let mut b = Board::from_fen("6k1/8/8/3q4/4P3/8/8/6K1 w - - 0 1").unwrap();
+        let tt = Table::new(1);
+        let mut line = Line::NEW;
+        let mut ctx = Search {
+            start: Instant::now(),
+            limits: Limits::default(),
+            stop: &AtomicBool::new(false),
+            extra_stop: None,
+            shared_nodes: None,
+            reported_nodes: 0,
+            thread_id: 0,
+            nodes: 0,
+            history: &[],
+            path: [0; MAX_PLY],
+            tt: &tt,
+            killers: [[Move::EMPTY; 2]; MAX_PLY],
+            counters: [[Move::EMPTY; 64]; 12],
+            previous: [None; MAX_PLY],
+            quiet_history: [[[0; 64]; 64]; 2],
+            unstable: false,
+            root_depth: 1,
+            draw_path: [false; MAX_PLY],
+            poll_mask: 63,
+        };
+        let _ = ctx.negamax(&mut b, 0, 1, -1000, 1000, true, usize::MAX, &mut line);
+        assert!(tt.probe(b.hash()).is_none());
     }
 }

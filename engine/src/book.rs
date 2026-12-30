@@ -117,16 +117,29 @@ impl Book {
     }
 
     pub fn discover() -> Option<Self> {
-        const PATH: &str = "books/book_v102.bin";
-        if let Ok(book) = Self::load(PATH) {
-            return Some(book);
+        const PATHS: [&str; 3] = [
+            "books/book.bin",
+            "books/book_v104.bin",
+            "books/book_v102.bin",
+        ];
+        for path in PATHS {
+            if let Ok(book) = Self::load(path) {
+                return Some(book);
+            }
         }
         // Covers an adjacent books/ as well as engine/target/{debug,release}/.
         let exe = std::env::current_exe().ok()?;
-        exe.parent()?
-            .ancestors()
-            .take(4)
-            .find_map(|dir| Self::load(dir.join(PATH)).ok())
+        let parent = exe.parent()?;
+        for path in PATHS {
+            if let Some(book) = parent
+                .ancestors()
+                .take(4)
+                .find_map(|dir| Self::load(dir.join(path)).ok())
+            {
+                return Some(book);
+            }
+        }
+        None
     }
 
     pub fn choose(&mut self, board: &mut Board, min_weight: u16) -> Option<Move> {

@@ -1,7 +1,7 @@
 use crate::{
     board::{Board, START_FEN},
     book::Book,
-    search::{self, DEFAULT_THREADS, Info, Limits, MATE_SCORE, MAX_PLY, MAX_THREADS},
+    search::{self, DEFAULT_THREADS, Info, Limits, MATE_BOUND, MATE_SCORE, MAX_THREADS},
     tt::{DEFAULT_MB, MAX_MB, Table},
     types::{Color, Kind},
 };
@@ -31,8 +31,16 @@ impl Position {
     fn parse(args: &[&str]) -> Option<Self> {
         let (mut board, rest) = match args {
             ["startpos", tail @ ..] => (Board::from_fen(START_FEN).ok()?, tail),
-            ["fen", tail @ ..] if tail.len() >= 6 => {
-                (Board::from_fen(&tail[..6].join(" ")).ok()?, &tail[6..])
+            ["fen", tail @ ..] if tail.len() >= 4 => {
+                let fen_len = if tail.len() >= 6 && tail[4] != "moves" {
+                    6
+                } else {
+                    4
+                };
+                (
+                    Board::from_fen(&tail[..fen_len].join(" ")).ok()?,
+                    &tail[fen_len..],
+                )
             }
             _ => return None,
         };
@@ -74,19 +82,21 @@ fn limits(args: &[&str], side: Color) -> Limits {
     } else {
         ("btime", "binc")
     };
-    Limits::timed(
+    let mut lim = Limits::timed(
         value("depth").map(|d| d.clamp(1, 127) as u8),
         value("movetime"),
         value(time),
         value(inc).unwrap_or(0),
-    )
+    );
+    lim.nodes = value("nodes");
+    lim
 }
 
 fn info(i: Info<'_>) {
     let nps = (i.nodes as u128 * 1_000_000_000) / i.elapsed.as_nanos().max(1);
     let mut out = io::stdout().lock();
     let _ = write!(out, "info depth {} score ", i.depth);
-    if i.score.abs() >= MATE_SCORE - MAX_PLY as i32 {
+    if i.score.abs() >= MATE_BOUND {
         let moves = (MATE_SCORE - i.score.abs() + 1) / 2 * i.score.signum();
         let _ = write!(out, "mate {moves}");
     } else {
@@ -134,8 +144,9 @@ struct Worker {
 impl Worker {
     fn spawn(mut pos: Position, args: &[&str], table: Arc<Table>, threads: usize) -> Self {
         let limits = limits(args, pos.board.side_to_move());
-        let infinite =
-            args.contains(&"infinite") || (limits.depth.is_none() && limits.hard.is_none());
+        let infinite = args.contains(&"infinite")
+            || args.contains(&"ponder")
+            || (limits.depth.is_none() && limits.hard.is_none() && limits.nodes.is_none());
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let handle = thread::Builder::new()
@@ -210,7 +221,7 @@ pub fn run() {
         }
         match cmd {
             "uci" => println!(
-                "id name ChessEngineFaker {}\nid author Volpisiek\noption name Hash type spin default {DEFAULT_MB} min 1 max {MAX_MB}\noption name Threads type spin default {DEFAULT_THREADS} min 1 max {MAX_THREADS}\noption name OwnBook type check default true\noption name BookPath type string default <empty>\noption name BookDepth type spin default 40 min 0 max 1024\noption name BookMinWeight type spin default 1 min 1 max 65535\nuciok",
+                "id name ChessEngineFaker {}\nid author Volpisiek\noption name Hash type spin default {DEFAULT_MB} min 1 max {MAX_MB}\noption name Clear Hash type button\noption name Threads type spin default {DEFAULT_THREADS} min 1 max {MAX_THREADS}\noption name OwnBook type check default true\noption name BookPath type string default <empty>\noption name BookDepth type spin default 40 min 0 max 1024\noption name BookMinWeight type spin default 1 min 1 max 65535\nuciok",
                 env!("CARGO_PKG_VERSION")
             ),
             "isready" => println!("readyok"),
@@ -219,6 +230,11 @@ pub fn run() {
                 table.clear();
             }
             "setoption" => match args {
+                ["name", a, b]
+                    if a.eq_ignore_ascii_case("Clear") && b.eq_ignore_ascii_case("Hash") =>
+                {
+                    table.clear();
+                }
                 ["name", name, "value", value] if name.eq_ignore_ascii_case("OwnBook") => {
                     if let Ok(enabled) = value.to_ascii_lowercase().parse::<bool>() {
                         own_book = enabled;
@@ -255,7 +271,11 @@ pub fn run() {
                 // Count plies from the FEN, including games supplied without move history.
                 let ply =
                     (pos.board.fullmove() - 1).saturating_mul(2) + pos.board.side_to_move() as u32;
+                let allow_book = !args
+                    .iter()
+                    .any(|&a| matches!(a, "infinite" | "depth" | "nodes" | "ponder"));
                 if own_book
+                    && allow_book
                     && ply < book_depth
                     && let Some(m) = book
                         .as_mut()
@@ -321,12 +341,16 @@ mod tests {
 
     #[test]
     fn game_repetition_and_fifty_moves() {
+        // At root (ply == 0), search always returns a legal move instead of short-circuiting.
         let mut repeated = parse("startpos moves g1f3 g8f6 f3g1 f6g8 g1f3 g8f6 f3g1 f6g8");
-        assert_eq!(result(&mut repeated, 1).1, 0);
+        assert!(result(&mut repeated, 1).0.is_some());
         let mut twice = parse("startpos moves g1f3 g8f6 f3g1 f6g8");
         assert_ne!(result(&mut twice, 1).1, 0);
+        // One ply before 50-move rule: child nodes hit halfmove == 100 and score 0.
+        let mut fifty_prev = parse("fen 7k/8/8/8/8/8/3Q4/4K3 w - - 99 50");
+        assert_eq!(result(&mut fifty_prev, 2).1, 0);
         let mut fifty = parse("fen 7k/8/8/8/8/8/3Q4/4K3 w - - 100 51");
-        assert_eq!(result(&mut fifty, 2).1, 0);
+        assert!(result(&mut fifty, 2).0.is_some());
         let mut stalemate = parse("fen k7/8/1QK5/8/8/8/8/8 b - - 0 1");
         assert_eq!(result(&mut stalemate, 1), (None, 0));
         let mut mate = parse("fen k7/1Q6/2K5/8/8/8/8/8 b - - 100 51");
@@ -407,12 +431,14 @@ mod tests {
             "wtime", "20000", "btime", "3050", "winc", "50", "binc", "200",
         ];
         let black = limits(&args, Color::Black);
-        assert_eq!(black.soft, Some(Duration::from_millis(207)));
-        assert_eq!(black.hard, Some(Duration::from_millis(250)));
+        assert_eq!(black.soft, Some(Duration::from_millis(257)));
+        assert_eq!(black.hard, Some(Duration::from_millis(257)));
         let blitz = limits(&["wtime", "300000", "btime", "300000"], Color::White);
         assert_eq!(blitz.soft, Some(Duration::from_millis(10712)));
         assert_eq!(blitz.hard, Some(Duration::from_millis(24995)));
         let fixed = limits(&["movetime", "100"], Color::White);
         assert_eq!(fixed.hard, Some(Duration::from_millis(95)));
+        let by_nodes = limits(&["nodes", "500"], Color::White);
+        assert_eq!(by_nodes.nodes, Some(500));
     }
 }
