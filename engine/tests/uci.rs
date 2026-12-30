@@ -25,10 +25,23 @@ fn handshake_and_interrupt() {
     let out = session("uci\nucinewgame\nposition startpos\ngo infinite\nisready\nstop\nquit\n");
     assert!(out.contains("id name ChessEngineFaker"));
     assert!(out.contains("id author "));
+    assert!(out.contains("option name Hash type spin default 64"));
     assert!(out.contains("uciok"));
     assert!(out.contains("readyok"));
     assert_eq!(out.matches("bestmove ").count(), 1);
     assert!(!out.contains("bestmove 0000"));
+}
+
+#[test]
+fn blitz_clock_finishes_promptly() {
+    let start = std::time::Instant::now();
+    let out = session(
+        "setoption name Hash value 8\nucinewgame\nposition startpos\ngo wtime 300000 btime 300000\n",
+    );
+    let elapsed = start.elapsed();
+    assert!(elapsed.as_secs_f64() < 12.0, "{elapsed:?} {out}");
+    assert!(out.contains(" hashfull "));
+    assert!(out.contains("bestmove ") && !out.contains("bestmove 0000"));
 }
 
 #[test]

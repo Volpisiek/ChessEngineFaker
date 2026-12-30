@@ -1,12 +1,13 @@
 use crate::{
     board::{Board, START_FEN},
     search::{self, Info, Limits, MATE_SCORE, MAX_PLY},
+    tt::{DEFAULT_MB, MAX_MB, Table},
     types::{Color, Kind},
 };
 use std::{
     io::{self, BufRead, Write},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -77,7 +78,6 @@ fn limits(args: &[&str], side: Color) -> Limits {
         value("movetime"),
         value(time),
         value(inc).unwrap_or(0),
-        value("movestogo").unwrap_or(30),
     )
 }
 
@@ -93,9 +93,10 @@ fn info(i: Info<'_>) {
     }
     let _ = write!(
         out,
-        " nodes {} nps {nps} time {}",
+        " nodes {} nps {nps} time {} hashfull {}",
         i.nodes,
-        i.elapsed.as_millis()
+        i.elapsed.as_millis(),
+        i.hashfull
     );
     if !i.pv.is_empty() {
         let _ = write!(out, " pv");
@@ -107,13 +108,24 @@ fn info(i: Info<'_>) {
     let _ = out.flush();
 }
 
+fn set_option(args: &[&str], tt: &mut Table) {
+    if let ["name", name, "value", value] = args
+        && name.eq_ignore_ascii_case("Hash")
+        && let Ok(mb) = value.parse::<usize>()
+        && (1..=MAX_MB).contains(&mb)
+        && mb != tt.megabytes()
+    {
+        *tt = Table::new(mb);
+    }
+}
+
 struct Worker {
     stop: Arc<AtomicBool>,
     handle: JoinHandle<()>,
     infinite: bool,
 }
 impl Worker {
-    fn spawn(mut pos: Position, args: &[&str]) -> Self {
+    fn spawn(mut pos: Position, args: &[&str], table: Arc<Mutex<Table>>) -> Self {
         let limits = limits(args, pos.board.side_to_move());
         let infinite =
             args.contains(&"infinite") || (limits.depth.is_none() && limits.hard.is_none());
@@ -122,7 +134,14 @@ impl Worker {
         let handle = thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                let best = search::search(&mut pos.board, &pos.history, limits, &flag, info);
+                let best = search::search(
+                    &mut pos.board,
+                    &pos.history,
+                    &mut table.lock().unwrap(),
+                    limits,
+                    &flag,
+                    info,
+                );
                 while infinite && !flag.load(Ordering::Relaxed) {
                     thread::park();
                 }
@@ -149,6 +168,7 @@ impl Worker {
 }
 
 pub fn run() {
+    let table = Arc::new(Mutex::new(Table::new(DEFAULT_MB)));
     let mut pos = Position::start();
     let mut worker: Option<Worker> = None;
     for line in io::stdin().lock().lines().map_while(Result::ok) {
@@ -156,15 +176,23 @@ pub fn run() {
         let Some((&cmd, args)) = words.split_first() else {
             continue;
         };
-        if matches!(cmd, "stop" | "quit" | "ucinewgame" | "position" | "go")
-            && let Some(w) = worker.take()
+        if matches!(
+            cmd,
+            "stop" | "quit" | "ucinewgame" | "position" | "go" | "setoption"
+        ) && let Some(w) = worker.take()
         {
             w.finish(true);
         }
         match cmd {
-            "uci" => println!("id name ChessEngineFaker\nid author Volpisiek\nuciok"),
+            "uci" => println!(
+                "id name ChessEngineFaker\nid author Volpisiek\noption name Hash type spin default {DEFAULT_MB} min 1 max {MAX_MB}\nuciok"
+            ),
             "isready" => println!("readyok"),
-            "ucinewgame" => pos = Position::start(),
+            "ucinewgame" => {
+                pos = Position::start();
+                table.lock().unwrap().clear();
+            }
+            "setoption" => set_option(args, &mut table.lock().unwrap()),
             "position" => {
                 if let Some(next) = Position::parse(args) {
                     pos = next
@@ -172,7 +200,7 @@ pub fn run() {
                     println!("info string invalid position")
                 }
             }
-            "go" => worker = Some(Worker::spawn(pos.clone(), args)),
+            "go" => worker = Some(Worker::spawn(pos.clone(), args, table.clone())),
             "quit" => break,
             _ => {}
         }
@@ -199,6 +227,7 @@ mod tests {
         let best = search::search(
             &mut pos.board,
             &pos.history,
+            &mut Table::new(1),
             Limits {
                 depth: Some(depth),
                 ..Limits::default()
@@ -282,13 +311,31 @@ mod tests {
     }
 
     #[test]
+    fn resize_hash() {
+        let mut table = Table::new(1);
+        set_option(&["name", "Hash", "value", "3"], &mut table);
+        assert_eq!(table.megabytes(), 3);
+        set_option(&["name", "Hash", "value", "0"], &mut table);
+        assert_eq!(table.megabytes(), 3);
+    }
+
+    #[test]
+    fn win_hanging_queen() {
+        let mut pos = parse("fen 6k1/8/8/3q4/4P3/8/8/6K1 w - - 0 1");
+        assert_eq!(result(&mut pos, 4).0.unwrap().to_string(), "e4d5");
+    }
+
+    #[test]
     fn clock_uses_active_side_and_increment() {
         let args = [
             "wtime", "20000", "btime", "3050", "winc", "50", "binc", "200",
         ];
         let black = limits(&args, Color::Black);
-        assert_eq!(black.soft, Some(Duration::from_millis(200)));
-        assert_eq!(black.hard, Some(Duration::from_millis(600)));
+        assert_eq!(black.soft, Some(Duration::from_millis(185)));
+        assert_eq!(black.hard, Some(Duration::from_millis(250)));
+        let blitz = limits(&["wtime", "300000", "btime", "300000"], Color::White);
+        assert_eq!(blitz.soft, Some(Duration::from_millis(8570)));
+        assert_eq!(blitz.hard, Some(Duration::from_millis(24995)));
         let fixed = limits(&["movetime", "100"], Color::White);
         assert_eq!(fixed.hard, Some(Duration::from_millis(95)));
     }

@@ -390,6 +390,28 @@ impl Board {
         self.hash ^ KEYS[EP + ep.file() as usize]
     }
 
+    // A speculative pass isn't a game move. Keep the clocks unchanged.
+    pub(crate) fn make_null(&mut self) -> Option<Square> {
+        let ep = self.en_passant.take();
+        if let Some(sq) = ep {
+            self.hash ^= KEYS[EP + sq.file() as usize];
+        }
+        self.side = self.side.other();
+        self.hash ^= KEYS[SIDE];
+        debug_assert_eq!(self.hash, self.recomputed_hash());
+        ep
+    }
+
+    pub(crate) fn unmake_null(&mut self, ep: Option<Square>) {
+        self.side = self.side.other();
+        self.hash ^= KEYS[SIDE];
+        self.en_passant = ep;
+        if let Some(sq) = ep {
+            self.hash ^= KEYS[EP + sq.file() as usize];
+        }
+        debug_assert_eq!(self.hash, self.recomputed_hash());
+    }
+
     pub fn recomputed_hash(&self) -> u64 {
         let mut hash = KEYS[RIGHTS + self.castling as usize];
         if self.side == Color::Black {
