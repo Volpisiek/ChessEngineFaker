@@ -1,6 +1,6 @@
 use crate::{
     board::Board,
-    eval::{MATERIAL, evaluate},
+    eval::evaluate,
     see,
     tt::{Bound, Table},
     types::{Kind, Move, Square},
@@ -82,7 +82,6 @@ struct Search<'a> {
     counters: [[Move; 64]; 12],
     previous: [Option<(usize, usize)>; MAX_PLY],
     quiet_history: [[[i16; 64]; 64]; 2],
-    in_null: bool,
     unstable: bool,
     root_depth: u8,
     draw_path: [bool; MAX_PLY],
@@ -156,19 +155,23 @@ impl Search<'_> {
     }
 
     fn repeated(&self, ply: usize, halfmove: u32) -> bool {
-        if halfmove < 8 || self.in_null {
+        let min_halfmove = if ply == 0 { 8 } else { 4 };
+        if halfmove < min_halfmove {
             return false;
         }
-        self.path[..ply]
+        let mut matches = self.path[..ply]
             .iter()
             .rev()
             .chain(self.history.iter().rev())
             .take(halfmove as usize)
             .skip(1)
             .step_by(2)
-            .filter(|&&key| key == self.path[ply])
-            .nth(1)
-            .is_some()
+            .filter(|&&key| key == self.path[ply]);
+        if ply == 0 {
+            matches.nth(1).is_some()
+        } else {
+            matches.next().is_some()
+        }
     }
 
     fn interrupted(&self) -> bool {
@@ -195,6 +198,7 @@ impl Search<'_> {
 
     // Depth zero enters quiescence. In check all evasions must be searched.
     // None propagates cancellation only after the parent has undone the move.
+    #[allow(clippy::too_many_arguments)]
     fn negamax(
         &mut self,
         b: &mut Board,
@@ -202,6 +206,7 @@ impl Search<'_> {
         ply: usize,
         mut alpha: i32,
         beta: i32,
+        allow_null: bool,
         pv: &mut Line,
     ) -> Option<i32> {
         if self.interrupted() {
@@ -232,11 +237,10 @@ impl Search<'_> {
         }
         let entry = self.tt.probe(key);
         // Internal iterative reduction when no hash move can guide the search.
-        let depth = depth - u8::from(depth >= 4 && entry.is_none());
+        let depth = depth - u8::from(depth >= 4 && entry.is_none() && !check);
         // Search PV nodes explicitly to reconstruct the line. Avoid reusing
         // bounds close to a fifty-move draw where the clock affects the result.
         if !pv_node
-            && !self.in_null
             && b.halfmove() + u32::from(depth) < 100
             && let Some(score) = entry.and_then(|e| e.cutoff(depth, ply, alpha, beta))
         {
@@ -296,15 +300,13 @@ impl Search<'_> {
                 || non_pawns
                     & (b.pieces(us.piece(Kind::Rook)).0 | b.pieces(us.piece(Kind::Queen)).0)
                     != 0)
-            && !self.in_null
+            && allow_null
             && static_eval >= beta
             && (safe_push || first_legal(b, list.as_slice()).is_some())
         {
             let ep = b.make_null();
             self.previous[ply + 1] = None;
-            self.in_null = true;
-            let result = self.negamax(b, depth - 3, ply + 1, -beta, 1 - beta, &mut child);
-            self.in_null = false;
+            let result = self.negamax(b, depth - 3, ply + 1, -beta, 1 - beta, false, &mut child);
             b.unmake_null(ep);
             if -result? >= beta {
                 return Some(beta);
@@ -384,11 +386,11 @@ impl Search<'_> {
                 && non_pawns != 0
                 && alpha.abs() < MATE_SCORE - MAX_PLY as i32
                 && static_eval
-                    + 150
+                    + 200
                     + if m.flags() == Move::EP {
                         100
                     } else {
-                        MATERIAL[b.piece_at(m.to()) as usize % 6]
+                        [100, 340, 365, 500, 1025, 0][b.piece_at(m.to()) as usize % 6]
                     }
                     < alpha;
             let Some(undo) = b.make_generated(m) else {
@@ -416,20 +418,36 @@ impl Search<'_> {
             // Keep cancellation inside the closure until the board is restored.
             let result = (|| {
                 if legal == 1 || depth == 0 {
-                    return Some(-self.negamax(b, next, ply + 1, -beta, -alpha, &mut child)?);
+                    return Some(-self.negamax(
+                        b,
+                        next,
+                        ply + 1,
+                        -beta,
+                        -alpha,
+                        true,
+                        &mut child,
+                    )?);
                 }
                 let reduction = if reduce && !pv_node && depth >= 5 && legal >= 9 {
                     2
                 } else {
                     u8::from(reduce)
                 };
-                let mut score =
-                    -self.negamax(b, next - reduction, ply + 1, -alpha - 1, -alpha, &mut child)?;
+                let mut score = -self.negamax(
+                    b,
+                    next - reduction,
+                    ply + 1,
+                    -alpha - 1,
+                    -alpha,
+                    true,
+                    &mut child,
+                )?;
                 if reduce && score > alpha {
-                    score = -self.negamax(b, next, ply + 1, -alpha - 1, -alpha, &mut child)?;
+                    score =
+                        -self.negamax(b, next, ply + 1, -alpha - 1, -alpha, true, &mut child)?;
                 }
                 if score > alpha && score < beta {
-                    score = -self.negamax(b, next, ply + 1, -beta, -alpha, &mut child)?;
+                    score = -self.negamax(b, next, ply + 1, -beta, -alpha, true, &mut child)?;
                 }
                 Some(score)
             })();
@@ -459,11 +477,7 @@ impl Search<'_> {
         if best == -INF {
             best = if check { mate } else { 0 };
         }
-        if pv.len > 0
-            && !self.in_null
-            && !self.draw_path[ply]
-            && b.halfmove() + u32::from(depth) < 100
-        {
+        if pv.len > 0 && !self.draw_path[ply] && b.halfmove() + u32::from(depth) < 100 {
             let bound = if best <= original_alpha {
                 Bound::UpperBound
             } else if best >= beta {
@@ -499,7 +513,6 @@ pub fn search(
         counters: [[EMPTY; 64]; 12],
         previous: [None; MAX_PLY],
         quiet_history: [[[0; 64]; 64]; 2],
-        in_null: false,
         unstable: false,
         root_depth: 0,
         draw_path: [false; MAX_PLY],
@@ -528,7 +541,7 @@ pub fn search(
             }
             let alpha = (previous - radius).max(-INF);
             let beta = (previous + radius).min(INF);
-            let Some(value) = ctx.negamax(board, depth, 0, alpha, beta, &mut line) else {
+            let Some(value) = ctx.negamax(board, depth, 0, alpha, beta, true, &mut line) else {
                 break 'iteration;
             };
             if value > alpha && value < beta {
