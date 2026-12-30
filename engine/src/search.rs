@@ -254,19 +254,21 @@ impl Search<'_> {
     }
 
     /// Dedicated quiescence search without Line/tried buffers or stalemate fallback movegen.
+    #[allow(clippy::too_many_arguments)]
     fn qsearch(
         &mut self,
         b: &mut Board,
         ply: usize,
         mut alpha: i32,
         beta: i32,
+        check: bool,
         plies_from_null: usize,
     ) -> Option<i32> {
         if self.interrupted() {
             return None;
         }
         self.nodes += 1;
-        let check = b.in_check(b.side_to_move());
+        debug_assert_eq!(check, b.in_check(b.side_to_move()));
         self.draw_path[ply] = false;
         let mate = -MATE_SCORE + ply as i32;
         self.path[ply] = b.repetition_key();
@@ -320,6 +322,7 @@ impl Search<'_> {
         let mut scores = [0i32; 256];
         let mut scored = false;
         let mut legal = 0;
+        let pinned = if check { 0 } else { b.pinned(us) };
         for i in 0..n {
             if i >= score_from {
                 if !scored {
@@ -373,16 +376,23 @@ impl Search<'_> {
                         [100, 340, 365, 500, 1025, 0][b.piece_at(m.to()) as usize % 6]
                     }
                     < alpha;
-            let Some(undo) = b.make_generated(m) else {
-                continue;
-            };
-            if delta && !b.in_check(us.other()) {
-                b.unmake_move(m, undo);
+            let gives_chk = b.gives_check(m);
+            if delta && !gives_chk {
                 continue;
             }
+            let Some(undo) = b.make_generated_checked(m, check, pinned) else {
+                continue;
+            };
             legal += 1;
             self.previous[ply + 1] = Some((b.piece_at(m.to()) as usize, m.to().index()));
-            let result = self.qsearch(b, ply + 1, -beta, -alpha, plies_from_null.saturating_add(1));
+            let result = self.qsearch(
+                b,
+                ply + 1,
+                -beta,
+                -alpha,
+                gives_chk,
+                plies_from_null.saturating_add(1),
+            );
             b.unmake_move(m, undo);
             let score = -result?;
             self.draw_path[ply] |= self.draw_path[ply + 1];
@@ -410,6 +420,7 @@ impl Search<'_> {
         ply: usize,
         mut alpha: i32,
         beta: i32,
+        check: bool,
         allow_null: bool,
         plies_from_null: usize,
         pv: &mut Line,
@@ -417,12 +428,12 @@ impl Search<'_> {
         if self.interrupted() {
             return None;
         }
-        let check = b.in_check(b.side_to_move());
+        debug_assert_eq!(check, b.in_check(b.side_to_move()));
         if depth == 0 && !check {
             if PV {
                 pv.len = 0;
             }
-            return self.qsearch(b, ply, alpha, beta, plies_from_null);
+            return self.qsearch(b, ply, alpha, beta, false, plies_from_null);
         }
         self.nodes += 1;
         if PV {
@@ -490,7 +501,7 @@ impl Search<'_> {
             let ep = b.make_null();
             self.previous[ply + 1] = None;
             let result =
-                self.negamax::<false>(b, depth - 3, ply + 1, -beta, 1 - beta, false, 0, pv);
+                self.negamax::<false>(b, depth - 3, ply + 1, -beta, 1 - beta, false, false, 0, pv);
             b.unmake_null(ep);
             let null_score = -result?;
             self.draw_path[ply] |= self.draw_path[ply + 1];
@@ -516,6 +527,7 @@ impl Search<'_> {
         let mut tried_count = 0;
         let mut quiet_count = 0;
         let lmp_limit = 3 + usize::from(depth).pow(2);
+        let pinned = if check { 0 } else { b.pinned(us) };
         let mut child = Line::NEW;
         for i in 0..n {
             let m = loop {
@@ -570,14 +582,14 @@ impl Search<'_> {
                 && m.flags() != Move::CASTLE
                 && b.piece_at(m.from()) != us.piece(Kind::Pawn)
                 && static_eval + 110 * i32::from(depth) <= alpha;
-            let Some(undo) = b.make_generated(m) else {
-                continue;
-            };
-            if (lmp || futility) && !b.in_check(us.other()) {
-                b.unmake_move(m, undo);
+            let gives_chk = b.gives_check(m);
+            if (lmp || futility) && !gives_chk {
                 pruned = true;
                 continue;
             }
+            let Some(undo) = b.make_generated_checked(m, check, pinned) else {
+                continue;
+            };
             legal += 1;
             quiet_count += usize::from(is_quiet);
             self.previous[ply + 1] = Some((b.piece_at(m.to()) as usize, m.to().index()));
@@ -592,7 +604,7 @@ impl Search<'_> {
                 && is_quiet
                 && m.flags() != Move::CASTLE
                 && !self.killers[ply].contains(&m)
-                && !b.in_check(us.other());
+                && !gives_chk;
             // PVS: scout later moves, verifying reduced fail-highs at full depth.
             // Keep cancellation inside the closure until the board is restored.
             let result = (|| {
@@ -603,6 +615,7 @@ impl Search<'_> {
                         ply + 1,
                         -beta,
                         -alpha,
+                        gives_chk,
                         true,
                         next_null,
                         &mut child,
@@ -619,6 +632,7 @@ impl Search<'_> {
                     ply + 1,
                     -alpha - 1,
                     -alpha,
+                    gives_chk,
                     true,
                     next_null,
                     &mut child,
@@ -630,6 +644,7 @@ impl Search<'_> {
                         ply + 1,
                         -alpha - 1,
                         -alpha,
+                        gives_chk,
                         true,
                         next_null,
                         &mut child,
@@ -642,6 +657,7 @@ impl Search<'_> {
                         ply + 1,
                         -beta,
                         -alpha,
+                        gives_chk,
                         true,
                         next_null,
                         &mut child,
@@ -780,9 +796,18 @@ fn search_worker(
             }
             let alpha = (previous - radius).max(-INF);
             let beta = (previous + radius).min(INF);
-            let Some(value) =
-                ctx.negamax::<true>(board, depth, 0, alpha, beta, true, usize::MAX, &mut line)
-            else {
+            let root_check = board.in_check(board.side_to_move());
+            let Some(value) = ctx.negamax::<true>(
+                board,
+                depth,
+                0,
+                alpha,
+                beta,
+                root_check,
+                true,
+                usize::MAX,
+                &mut line,
+            ) else {
                 break 'iteration;
             };
             if value > alpha && value < beta {
@@ -1116,7 +1141,8 @@ mod tests {
             draw_path: [false; MAX_PLY],
             poll_mask: 63,
         };
-        let _ = ctx.negamax::<true>(&mut b, 0, 1, -1000, 1000, true, usize::MAX, &mut line);
+        let chk = b.in_check(b.side_to_move());
+        let _ = ctx.negamax::<true>(&mut b, 0, 1, -1000, 1000, chk, true, usize::MAX, &mut line);
         assert!(tt.probe(b.hash()).is_none());
     }
 

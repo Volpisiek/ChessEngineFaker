@@ -246,6 +246,7 @@ const RIGHTS_MASK: [u8; 64] = {
 #[derive(Debug)]
 pub struct UndoInfo {
     hash: u64,
+    eval: crate::eval::Accumulator,
     halfmove: u32,
     fullmove: u32,
     castling: u8,
@@ -303,9 +304,154 @@ impl Board {
         self.make_generated(m)
     }
 
+    #[inline]
+    fn unmake_place(&mut self, sq: Square, piece: Piece) {
+        let p = piece as usize;
+        let bit = 1u64 << sq.index();
+        self.mailbox[sq.index()] = piece;
+        self.pieces[p].0 |= bit;
+        self.occupancy[p / 6].0 |= bit;
+        self.occupancy[2].0 |= bit;
+    }
+
+    #[inline]
+    fn unmake_remove(&mut self, sq: Square, piece: Piece) {
+        let p = piece as usize;
+        let bit = 1u64 << sq.index();
+        self.mailbox[sq.index()] = Piece::Empty;
+        self.pieces[p].0 ^= bit;
+        self.occupancy[p / 6].0 ^= bit;
+        self.occupancy[2].0 ^= bit;
+    }
+
+    #[inline]
+    fn unmake_relocate(&mut self, from: Square, to: Square, piece: Piece) {
+        let p = piece as usize;
+        let bits = (1u64 << from.index()) | (1u64 << to.index());
+        self.mailbox[from.index()] = Piece::Empty;
+        self.mailbox[to.index()] = piece;
+        self.pieces[p].0 ^= bits;
+        self.occupancy[p / 6].0 ^= bits;
+        self.occupancy[2].0 ^= bits;
+    }
+
+    /// Bitboard of `side` pieces pinned to their king against enemy sliders.
+    #[inline]
+    pub(crate) fn pinned(&self, side: Color) -> u64 {
+        let occ = self.occupied().0;
+        let own = self.occupancy(side).0;
+        let Some(king) = self.pieces(side.piece(Kind::King)).lsb() else {
+            return 0;
+        };
+        let them = side.other();
+        let enemy_bq =
+            self.pieces(them.piece(Kind::Bishop)).0 | self.pieces(them.piece(Kind::Queen)).0;
+        let enemy_rq =
+            self.pieces(them.piece(Kind::Rook)).0 | self.pieces(them.piece(Kind::Queen)).0;
+        let b_block = crate::attacks::bishop(king, occ) & own;
+        let r_block = crate::attacks::rook(king, occ) & own;
+        let mut pinned = 0u64;
+        if b_block != 0 && enemy_bq != 0 {
+            let mut snipers = Bitboard(crate::attacks::bishop(king, occ ^ b_block) & enemy_bq);
+            while let Some(s) = snipers.pop_lsb() {
+                pinned |= crate::attacks::bishop(s, occ) & b_block;
+            }
+        }
+        if r_block != 0 && enemy_rq != 0 {
+            let mut snipers = Bitboard(crate::attacks::rook(king, occ ^ r_block) & enemy_rq);
+            while let Some(s) = snipers.pop_lsb() {
+                pinned |= crate::attacks::rook(s, occ) & r_block;
+            }
+        }
+        pinned
+    }
+
+    /// Returns true if pseudo-legal move `m` delivers check to the enemy king.
+    #[inline]
+    pub(crate) fn gives_check(&self, m: Move) -> bool {
+        let us = self.side;
+        let them = us.other();
+        let Some(ek) = self.pieces(them.piece(Kind::King)).lsb() else {
+            return false;
+        };
+        let (from, to) = (m.from(), m.to());
+        let from_bit = 1u64 << from.index();
+        let to_bit = 1u64 << to.index();
+        let moving = self.piece_at(from);
+        let flags = m.flags();
+
+        let mut after_occ = (self.occupied().0 & !from_bit) | to_bit;
+        if flags == Move::EP {
+            after_occ &= !(1u64 << (to.index() ^ 8));
+        }
+        let mut our_bq = (self.pieces(us.piece(Kind::Bishop)).0
+            | self.pieces(us.piece(Kind::Queen)).0)
+            & !from_bit;
+        let mut our_rq = (self.pieces(us.piece(Kind::Rook)).0
+            | self.pieces(us.piece(Kind::Queen)).0)
+            & !from_bit;
+
+        let final_kind = if m.is_promotion() {
+            1 + (flags & 3)
+        } else {
+            moving as u8 % 6
+        };
+        match final_kind {
+            0 => {
+                if crate::attacks::pawn(ek, them) & to_bit != 0 {
+                    return true;
+                }
+            }
+            1 => {
+                if crate::attacks::KNIGHT[ek.index()] & to_bit != 0 {
+                    return true;
+                }
+            }
+            2 => our_bq |= to_bit,
+            3 => our_rq |= to_bit,
+            4 => {
+                our_bq |= to_bit;
+                our_rq |= to_bit;
+            }
+            5 if flags == Move::CASTLE => {
+                let (a, b) = castle_rook(to);
+                let a_bit = 1u64 << a.index();
+                let b_bit = 1u64 << b.index();
+                after_occ = (after_occ & !a_bit) | b_bit;
+                our_rq = (our_rq & !a_bit) | b_bit;
+            }
+            _ => {}
+        }
+        (our_bq != 0 && crate::attacks::bishop(ek, after_occ) & our_bq != 0)
+            || (our_rq != 0 && crate::attacks::rook(ek, after_occ) & our_rq != 0)
+    }
+
     /// Only for a pseudo-legal move generated in this exact position.
     #[inline]
     pub(crate) fn make_generated(&mut self, m: Move) -> Option<UndoInfo> {
+        self.make_generated_inner(m, true)
+    }
+
+    /// Like `make_generated`, skipping `in_check` when the move cannot expose the king.
+    #[inline]
+    pub(crate) fn make_generated_checked(
+        &mut self,
+        m: Move,
+        in_check: bool,
+        pinned: u64,
+    ) -> Option<UndoInfo> {
+        let us = self.side;
+        let from = m.from();
+        let moving = self.piece_at(from);
+        let must_check = in_check
+            || moving == us.piece(Kind::King)
+            || m.flags() == Move::EP
+            || (pinned & (1u64 << from.index())) != 0;
+        self.make_generated_inner(m, must_check)
+    }
+
+    #[inline]
+    fn make_generated_inner(&mut self, m: Move, verify_check: bool) -> Option<UndoInfo> {
         let (from, to) = (m.from(), m.to());
         let us = self.side;
         let moving = self.piece_at(from);
@@ -313,6 +459,7 @@ impl Board {
         let captured = self.piece_at(target);
         let undo = UndoInfo {
             hash: self.hash,
+            eval: self.eval,
             halfmove: self.halfmove,
             fullmove: self.fullmove,
             castling: self.castling,
@@ -354,9 +501,13 @@ impl Board {
         self.fullmove = self.fullmove.saturating_add(us as u32);
         self.side = us.other();
         debug_assert_eq!(self.hash, self.recomputed_hash());
-        if self.in_check(us) {
-            self.unmake_move(m, undo);
-            return None;
+        if verify_check {
+            if self.in_check(us) {
+                self.unmake_move(m, undo);
+                return None;
+            }
+        } else {
+            debug_assert!(!self.in_check(us));
         }
         Some(undo)
     }
@@ -368,23 +519,24 @@ impl Board {
         let (from, to) = (m.from(), m.to());
         let moved = self.piece_at(to);
         if m.is_promotion() {
-            self.remove(to, moved);
-            self.place(from, self.side.piece(Kind::Pawn));
+            self.unmake_remove(to, moved);
+            self.unmake_place(from, self.side.piece(Kind::Pawn));
         } else {
-            self.relocate(to, from, moved);
+            self.unmake_relocate(to, from, moved);
             if m.flags() == Move::CASTLE {
                 let (a, b) = castle_rook(to);
-                self.relocate(b, a, self.side.piece(Kind::Rook));
+                self.unmake_relocate(b, a, self.side.piece(Kind::Rook));
             }
         }
         if undo.captured != Piece::Empty {
-            self.place(captured_square(m), undo.captured);
+            self.unmake_place(captured_square(m), undo.captured);
         }
         self.castling = undo.castling;
         self.en_passant = undo.en_passant;
         self.halfmove = undo.halfmove;
         self.fullmove = undo.fullmove;
         self.hash = undo.hash;
+        self.eval = undo.eval;
     }
 
     /// An en passant target distinguishes repetitions only if a legal capture exists.
@@ -529,5 +681,36 @@ mod tests {
         assert_eq!(b.halfmove(), 0);
         assert_eq!(b.fullmove(), 1);
         assert_eq!(b.to_fen(), START_FEN);
+    }
+
+    #[test]
+    fn gives_check_matches_make_move() {
+        let fens = [
+            START_FEN,
+            KIWIPETE,
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+            "4k3/8/8/3pP3/8/8/3R4/4K3 w - d6 0 1", // EP discovered check
+            "4k3/P7/8/8/8/8/8/4K3 w - - 0 1",      // promotion checks
+            "3rk3/8/8/8/8/8/8/R3K2R w KQ - 0 1",   // castle check
+        ];
+        for fen in fens {
+            let mut b = Board::from_fen(fen).unwrap();
+            let in_chk = b.in_check(b.side_to_move());
+            let pin = if in_chk {
+                0
+            } else {
+                b.pinned(b.side_to_move())
+            };
+            for &m in b.generate_moves().as_slice() {
+                let predicted = b.gives_check(m);
+                let us = b.side_to_move();
+                if let Some(undo) = b.make_generated_checked(m, in_chk, pin) {
+                    let actual = b.in_check(us.other());
+                    assert_eq!(predicted, actual, "{m} on {fen}");
+                    b.unmake_move(m, undo);
+                }
+            }
+        }
     }
 }
