@@ -791,9 +791,12 @@ impl Search<'_> {
         if prune && (1..=3).contains(&depth) && static_eval - rfp_margin >= beta {
             return Some(beta);
         }
-        // Null-move pruning before generating moves. Never in check.
+        // Null-move pruning before generating moves. Never in check or pure pawn endgames.
+        let tt_blocks_nmp =
+            entry.is_some_and(|e| e.bound == Bound::UpperBound && e.score(ply) < beta);
         if depth >= 3
             && prune
+            && !tt_blocks_nmp
             && (non_pawns.count_ones() >= 2
                 || non_pawns
                     & (b.pieces(us.piece(Kind::Rook)).0 | b.pieces(us.piece(Kind::Queen)).0)
@@ -801,11 +804,13 @@ impl Search<'_> {
             && allow_null
             && static_eval >= beta
         {
+            let r = (3 + depth / 3 + ((static_eval - beta) / 200).clamp(0, 3) as u8).min(depth);
+            let null_depth = depth - r;
             let ep = b.make_null();
             self.previous[ply + 1] = None;
             let result = self.negamax::<false>(
                 b,
-                depth - 3,
+                null_depth,
                 ply + 1,
                 -beta,
                 1 - beta,
@@ -816,10 +821,30 @@ impl Search<'_> {
                 pv,
             );
             b.unmake_null(ep);
-            let null_score = -result?;
+            let mut null_score = -result?;
             self.draw_path[ply] |= self.draw_path[ply + 1];
             if null_score >= beta {
-                return Some(beta);
+                if null_score >= MATE_BOUND {
+                    null_score = beta;
+                }
+                if depth < 12 {
+                    return Some(null_score);
+                }
+                let verify = self.negamax::<false>(
+                    b,
+                    null_depth.max(1),
+                    ply,
+                    beta - 1,
+                    beta,
+                    false,
+                    false,
+                    plies_from_null,
+                    false,
+                    pv,
+                )?;
+                if verify >= beta {
+                    return Some(null_score);
+                }
             }
         }
         let hint = entry.map(|e| e.best).unwrap_or(Move::EMPTY);
