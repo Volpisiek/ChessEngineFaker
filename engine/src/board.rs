@@ -36,11 +36,15 @@ pub struct Board {
     halfmove: u32,
     fullmove: u32,
     hash: u64,
+    pawn_hash: u64,
 }
 
 impl Board {
     pub fn hash(&self) -> u64 {
         self.hash
+    }
+    pub fn pawn_hash(&self) -> u64 {
+        self.pawn_hash
     }
     pub fn side_to_move(&self) -> Color {
         self.side
@@ -82,7 +86,11 @@ impl Board {
         self.pieces[p].0 |= bit;
         self.occupancy[p / 6].0 |= bit;
         self.occupancy[2].0 |= bit;
-        self.hash ^= KEYS[p * 64 + sq.index()];
+        let key = KEYS[p * 64 + sq.index()];
+        self.hash ^= key;
+        if p == Piece::WhitePawn as usize || p == Piece::BlackPawn as usize {
+            self.pawn_hash ^= key;
+        }
     }
 
     /// Parses six FEN fields without checking whether the position is reachable.
@@ -152,6 +160,7 @@ impl Board {
             halfmove,
             fullmove,
             hash,
+            pawn_hash: 0,
         };
         let mut rows = layout.split('/');
         for rank in (0..8).rev() {
@@ -246,6 +255,7 @@ const RIGHTS_MASK: [u8; 64] = {
 #[derive(Debug)]
 pub struct UndoInfo {
     hash: u64,
+    pawn_hash: u64,
     eval: crate::eval::Accumulator,
     halfmove: u32,
     fullmove: u32,
@@ -280,7 +290,11 @@ impl Board {
         self.pieces[p].0 ^= bit;
         self.occupancy[p / 6].0 ^= bit;
         self.occupancy[2].0 ^= bit;
-        self.hash ^= KEYS[p * 64 + sq.index()];
+        let key = KEYS[p * 64 + sq.index()];
+        self.hash ^= key;
+        if p == Piece::WhitePawn as usize || p == Piece::BlackPawn as usize {
+            self.pawn_hash ^= key;
+        }
     }
 
     #[inline]
@@ -293,7 +307,11 @@ impl Board {
         self.pieces[p].0 ^= bits;
         self.occupancy[p / 6].0 ^= bits;
         self.occupancy[2].0 ^= bits;
-        self.hash ^= KEYS[p * 64 + from.index()] ^ KEYS[p * 64 + to.index()];
+        let key = KEYS[p * 64 + from.index()] ^ KEYS[p * 64 + to.index()];
+        self.hash ^= key;
+        if p == Piece::WhitePawn as usize || p == Piece::BlackPawn as usize {
+            self.pawn_hash ^= key;
+        }
     }
 
     /// Validate arbitrary packed input. Tree walkers already have a generated list.
@@ -459,6 +477,7 @@ impl Board {
         let captured = self.piece_at(target);
         let undo = UndoInfo {
             hash: self.hash,
+            pawn_hash: self.pawn_hash,
             eval: self.eval,
             halfmove: self.halfmove,
             fullmove: self.fullmove,
@@ -501,6 +520,7 @@ impl Board {
         self.fullmove = self.fullmove.saturating_add(us as u32);
         self.side = us.other();
         debug_assert_eq!(self.hash, self.recomputed_hash());
+        debug_assert_eq!(self.pawn_hash, self.recomputed_pawn_hash());
         if verify_check {
             if self.in_check(us) {
                 self.unmake_move(m, undo);
@@ -536,6 +556,7 @@ impl Board {
         self.halfmove = undo.halfmove;
         self.fullmove = undo.fullmove;
         self.hash = undo.hash;
+        self.pawn_hash = undo.pawn_hash;
         self.eval = undo.eval;
     }
 
@@ -581,6 +602,16 @@ impl Board {
             self.hash ^= KEYS[EP + sq.file() as usize];
         }
         debug_assert_eq!(self.hash, self.recomputed_hash());
+    }
+
+    pub fn recomputed_pawn_hash(&self) -> u64 {
+        let mut hash = 0u64;
+        for (i, &p) in self.mailbox.iter().enumerate() {
+            if p == Piece::WhitePawn || p == Piece::BlackPawn {
+                hash ^= KEYS[p as usize * 64 + i];
+            }
+        }
+        hash
     }
 
     pub fn recomputed_hash(&self) -> u64 {
@@ -712,5 +743,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pawn_hash_incremental_round_trip() {
+        let mut b = Board::from_fen(KIWIPETE).unwrap();
+        assert_eq!(b.pawn_hash(), b.recomputed_pawn_hash());
+        for &m in b.generate_moves().as_slice() {
+            let before = b.pawn_hash();
+            if let Some(undo) = b.make_generated(m) {
+                assert_eq!(b.pawn_hash(), b.recomputed_pawn_hash(), "{m}");
+                b.unmake_move(m, undo);
+                assert_eq!(b.pawn_hash(), before, "undo {m}");
+            }
+        }
+        let mut ep = Board::from_fen(EP_FENS[0]).unwrap();
+        let ep_m = ep
+            .generate_moves()
+            .as_slice()
+            .iter()
+            .copied()
+            .find(|m| m.to_string() == "e5d6")
+            .unwrap();
+        let before = ep.pawn_hash();
+        let undo = ep.make_move(ep_m).unwrap();
+        assert_eq!(ep.pawn_hash(), ep.recomputed_pawn_hash());
+        ep.unmake_move(ep_m, undo);
+        assert_eq!(ep.pawn_hash(), before);
     }
 }

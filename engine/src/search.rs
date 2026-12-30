@@ -34,7 +34,18 @@ pub const MATE_BOUND: i32 = MATE_SCORE - 2 * MAX_PLY as i32;
 pub const DEFAULT_THREADS: usize = 1;
 pub const MAX_THREADS: usize = 64;
 const MAX_HIST: i32 = 16384;
+const PAWN_CORR_SIZE: usize = 16384;
+const PAWN_CORR_MASK: usize = PAWN_CORR_SIZE - 1;
+const PAWN_CORR_LIMIT: i32 = 16384;
+type PawnCorr = [[i16; PAWN_CORR_SIZE]; 2];
 type ContHist = [[[[i16; 64]; 6]; 64]; 6];
+
+fn new_pawn_corr() -> Box<PawnCorr> {
+    vec![[0i16; PAWN_CORR_SIZE]; 2]
+        .into_boxed_slice()
+        .try_into()
+        .expect("pawn correction table allocation size")
+}
 
 fn new_cont_hist() -> Box<ContHist> {
     vec![[[[0i16; 64]; 6]; 64]; 6]
@@ -49,6 +60,7 @@ pub struct SearchState {
     quiet_history: [[[i16; 64]; 64]; 2],
     capture_history: [[[i16; 6]; 64]; 12],
     counters: [[Move; 64]; 12],
+    pawn_corr: Box<PawnCorr>,
 }
 
 impl Default for SearchState {
@@ -63,6 +75,7 @@ impl SearchState {
             quiet_history: [[[0; 64]; 64]; 2],
             capture_history: [[[0; 6]; 64]; 12],
             counters: [[Move::EMPTY; 64]; 12],
+            pawn_corr: new_pawn_corr(),
         }
     }
 
@@ -70,6 +83,9 @@ impl SearchState {
         self.quiet_history = [[[0; 64]; 64]; 2];
         self.capture_history = [[[0; 6]; 64]; 12];
         self.counters = [[Move::EMPTY; 64]; 12];
+        for side in self.pawn_corr.iter_mut() {
+            side.fill(0);
+        }
     }
 
     pub fn decay(&mut self) {
@@ -85,6 +101,11 @@ impl SearchState {
                 for entry in to {
                     *entry >>= 1;
                 }
+            }
+        }
+        for side in self.pawn_corr.iter_mut() {
+            for entry in side.iter_mut() {
+                *entry >>= 1;
             }
         }
     }
@@ -186,6 +207,7 @@ struct Search<'a> {
     quiet_history: [[[i16; 64]; 64]; 2],
     capture_history: [[[i16; 6]; 64]; 12],
     cont_hist: Box<ContHist>,
+    pawn_corr: Box<PawnCorr>,
     eval_stack: [i32; MAX_PLY],
     unstable: bool,
     root_depth: u8,
@@ -479,6 +501,14 @@ impl Search<'_> {
     }
 
     #[inline]
+    fn correct_eval(&self, b: &Board, raw: i32) -> i32 {
+        let side = b.side_to_move() as usize;
+        let idx = (b.pawn_hash() as usize) & PAWN_CORR_MASK;
+        let corr = self.pawn_corr[side][idx] as i32 / 256;
+        (raw + corr).clamp(-(MATE_BOUND - 1), MATE_BOUND - 1)
+    }
+
+    #[inline]
     fn cont_score(&self, b: &Board, m: Move, ply: usize) -> i32 {
         let cur_p = b.piece_at(m.from()) as usize;
         if cur_p >= 12 {
@@ -643,7 +673,11 @@ impl Search<'_> {
         let us = b.side_to_move();
         let non_pawns = b.occupancy(us).0
             & !(b.pieces(us.piece(Kind::Pawn)).0 | b.pieces(us.piece(Kind::King)).0);
-        let static_eval = if check { -INF } else { evaluate(b) };
+        let static_eval = if check {
+            -INF
+        } else {
+            self.correct_eval(b, evaluate(b))
+        };
         let mut best = static_eval;
         if !check {
             if best >= beta {
@@ -832,7 +866,12 @@ impl Search<'_> {
             return Some(if check { 0 } else { evaluate(b) });
         }
         let prune = !PV && !check && non_pawns != 0 && beta.abs() < MATE_BOUND && b.halfmove() < 90;
-        let static_eval = if check { INF } else { evaluate(b) };
+        let raw_eval = if check { INF } else { evaluate(b) };
+        let static_eval = if check {
+            INF
+        } else {
+            self.correct_eval(b, raw_eval)
+        };
         self.eval_stack[ply] = static_eval;
         let improving = !check
             && if ply >= 2 && self.eval_stack[ply - 2] != INF {
@@ -1119,6 +1158,27 @@ impl Search<'_> {
             if bound == Bound::UpperBound || tt_move != Move::EMPTY {
                 self.tt.store(key, tt_move, final_score, depth, bound, ply);
             }
+            if !check
+                && final_score.abs() < MATE_BOUND
+                && (best_move == Move::EMPTY || !tactical(best_move))
+            {
+                let diff = final_score - raw_eval;
+                let update_ok = match bound {
+                    Bound::Exact => true,
+                    Bound::LowerBound => diff > 0,
+                    Bound::UpperBound => diff < 0,
+                };
+                if update_ok {
+                    let side = us as usize;
+                    let idx = (b.pawn_hash() as usize) & PAWN_CORR_MASK;
+                    let weight = i32::from(depth + 1).min(16);
+                    let entry = self.pawn_corr[side][idx] as i32;
+                    let scaled = (diff * 256).clamp(-PAWN_CORR_LIMIT, PAWN_CORR_LIMIT);
+                    let next = (entry * (256 - weight) + scaled * weight) / 256;
+                    self.pawn_corr[side][idx] =
+                        next.clamp(-PAWN_CORR_LIMIT, PAWN_CORR_LIMIT) as i16;
+                }
+            }
         }
         Some(final_score)
     }
@@ -1155,6 +1215,7 @@ fn search_worker(
         quiet_history: initial_state.quiet_history,
         capture_history: initial_state.capture_history,
         cont_hist: new_cont_hist(),
+        pawn_corr: initial_state.pawn_corr.clone(),
         eval_stack: [INF; MAX_PLY],
         unstable: false,
         root_depth: 0,
@@ -1275,6 +1336,7 @@ fn search_worker(
             quiet_history: ctx.quiet_history,
             capture_history: ctx.capture_history,
             counters: ctx.counters,
+            pawn_corr: ctx.pawn_corr,
         })
     } else {
         None
@@ -1522,6 +1584,7 @@ mod tests {
             quiet_history: [[[0; 64]; 64]; 2],
             capture_history: [[[0; 6]; 64]; 12],
             cont_hist: new_cont_hist(),
+            pawn_corr: new_pawn_corr(),
             eval_stack: [INF; MAX_PLY],
             unstable: false,
             root_depth: 1,
@@ -1597,6 +1660,7 @@ mod tests {
             quiet_history: [[[0; 64]; 64]; 2],
             capture_history: [[[0; 6]; 64]; 12],
             cont_hist: new_cont_hist(),
+            pawn_corr: new_pawn_corr(),
             eval_stack: [INF; MAX_PLY],
             unstable: false,
             root_depth: 1,
