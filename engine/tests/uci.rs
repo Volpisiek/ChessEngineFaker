@@ -22,7 +22,9 @@ fn session(commands: &str) -> String {
 
 #[test]
 fn handshake_and_interrupt() {
-    let out = session("uci\nucinewgame\nposition startpos\ngo infinite\nisready\nstop\nquit\n");
+    let out = session(
+        "uci\nsetoption name OwnBook value false\nucinewgame\nposition startpos\ngo infinite\nisready\nstop\nquit\n",
+    );
     assert!(out.contains("id name ChessEngineFaker"));
     assert!(out.contains("id author "));
     assert!(out.contains("option name Hash type spin default 64"));
@@ -36,12 +38,63 @@ fn handshake_and_interrupt() {
 fn blitz_clock_finishes_promptly() {
     let start = std::time::Instant::now();
     let out = session(
-        "setoption name Hash value 8\nucinewgame\nposition startpos\ngo wtime 300000 btime 300000\n",
+        "setoption name OwnBook value false\nsetoption name Hash value 8\nucinewgame\nposition startpos\ngo wtime 300000 btime 300000\n",
     );
     let elapsed = start.elapsed();
     assert!(elapsed.as_secs_f64() < 12.0, "{elapsed:?} {out}");
     assert!(out.contains(" hashfull "));
     assert!(out.contains("bestmove ") && !out.contains("bestmove 0000"));
+}
+
+#[test]
+fn default_book_and_disabled_search() {
+    let out = session(
+        "uci\nposition startpos\ngo depth 1\nsetoption name OwnBook value false\ngo depth 1\n",
+    );
+    assert!(out.contains("option name OwnBook type check default true"));
+    assert!(out.contains("option name BookPath type string"));
+    assert_eq!(
+        out.matches("info depth 0 score cp 0 string book").count(),
+        1
+    );
+    let first = out
+        .lines()
+        .find(|line| line.starts_with("bestmove "))
+        .unwrap();
+    assert!(matches!(
+        first,
+        "bestmove e2e4" | "bestmove d2d4" | "bestmove c2c4" | "bestmove g1f3"
+    ));
+    assert_eq!(out.matches("info depth 1 score").count(), 1);
+    assert_eq!(out.matches("bestmove ").count(), 2);
+}
+
+#[test]
+fn custom_path_missing_or_malformed_book() {
+    let dir = std::env::temp_dir().join(format!("ChessEngineFaker book {}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("test book.bin");
+    let commands = format!(
+        "setoption name BookPath value {}\nposition startpos\ngo depth 1\n",
+        path.display()
+    );
+    for data in [None, Some(vec![0; 15]), Some(vec![0; 16])] {
+        if let Some(bytes) = data {
+            std::fs::write(&path, bytes).unwrap();
+        }
+        let out = session(&commands);
+        assert!(out.contains("info depth 1 score") && !out.contains("string book"));
+    }
+    let mut record = 0x463b96181691fc9cu64.to_be_bytes().to_vec();
+    record.extend_from_slice(&[0x02, 0x10, 0, 1, 0, 0, 0, 0]); // a2a3
+    std::fs::write(&path, record).unwrap();
+    let out = session(&commands);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        ["info depth 0 score cp 0 string book", "bestmove a2a3"]
+    );
 }
 
 #[test]

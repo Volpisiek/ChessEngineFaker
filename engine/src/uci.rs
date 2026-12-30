@@ -1,5 +1,6 @@
 use crate::{
     board::{Board, START_FEN},
+    book::Book,
     search::{self, Info, Limits, MATE_SCORE, MAX_PLY},
     tt::{DEFAULT_MB, MAX_MB, Table},
     types::{Color, Kind},
@@ -168,6 +169,8 @@ impl Worker {
 }
 
 pub fn run() {
+    let mut own_book = true;
+    let mut book = Book::discover();
     let table = Arc::new(Mutex::new(Table::new(DEFAULT_MB)));
     let mut pos = Position::start();
     let mut worker: Option<Worker> = None;
@@ -185,14 +188,29 @@ pub fn run() {
         }
         match cmd {
             "uci" => println!(
-                "id name ChessEngineFaker\nid author Volpisiek\noption name Hash type spin default {DEFAULT_MB} min 1 max {MAX_MB}\nuciok"
+                "id name ChessEngineFaker\nid author Volpisiek\noption name Hash type spin default {DEFAULT_MB} min 1 max {MAX_MB}\noption name OwnBook type check default true\noption name BookPath type string default <empty>\nuciok"
             ),
             "isready" => println!("readyok"),
             "ucinewgame" => {
                 pos = Position::start();
                 table.lock().unwrap().clear();
             }
-            "setoption" => set_option(args, &mut table.lock().unwrap()),
+            "setoption" => match args {
+                ["name", name, "value", value] if name.eq_ignore_ascii_case("OwnBook") => {
+                    if let Ok(enabled) = value.to_ascii_lowercase().parse::<bool>() {
+                        own_book = enabled;
+                    }
+                }
+                ["name", name, "value", path @ ..] if name.eq_ignore_ascii_case("BookPath") => {
+                    let path = path.join(" ");
+                    book = if path.is_empty() || path == "<empty>" {
+                        Book::discover()
+                    } else {
+                        Book::load(path).ok()
+                    };
+                }
+                _ => set_option(args, &mut table.lock().unwrap()),
+            },
             "position" => {
                 if let Some(next) = Position::parse(args) {
                     pos = next
@@ -200,7 +218,13 @@ pub fn run() {
                     println!("info string invalid position")
                 }
             }
-            "go" => worker = Some(Worker::spawn(pos.clone(), args, table.clone())),
+            "go" => {
+                if own_book && let Some(m) = book.as_mut().and_then(|b| b.choose(&mut pos.board)) {
+                    println!("info depth 0 score cp 0 string book\nbestmove {m}");
+                } else {
+                    worker = Some(Worker::spawn(pos.clone(), args, table.clone()));
+                }
+            }
             "quit" => break,
             _ => {}
         }
