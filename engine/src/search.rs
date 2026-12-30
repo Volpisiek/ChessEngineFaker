@@ -3,17 +3,19 @@ use crate::{
     eval::evaluate,
     see,
     tt::{Bound, Table},
-    types::{Kind, Move, Square},
+    types::{Kind, Move},
 };
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    thread,
     time::{Duration, Instant},
 };
 
 pub const MATE_SCORE: i32 = 30000;
 const INF: i32 = 32000;
 pub const MAX_PLY: usize = 128;
-const EMPTY: Move = Move::new(Square::new(0), Square::new(0), 0);
+pub const DEFAULT_THREADS: usize = 1;
+pub const MAX_THREADS: usize = 64;
 
 #[derive(Clone, Copy, Default)]
 pub struct Limits {
@@ -60,7 +62,7 @@ struct Line {
 }
 impl Line {
     const NEW: Self = Self {
-        moves: [EMPTY; MAX_PLY],
+        moves: [Move::EMPTY; MAX_PLY],
         len: 0,
     };
     fn prepend(&mut self, m: Move, child: &Line) {
@@ -74,10 +76,14 @@ struct Search<'a> {
     start: Instant,
     limits: Limits,
     stop: &'a AtomicBool,
+    extra_stop: Option<&'a AtomicBool>,
+    shared_nodes: Option<&'a AtomicU64>,
+    reported_nodes: u64,
+    thread_id: usize,
     nodes: u64,
     history: &'a [u64],
     path: [u64; MAX_PLY],
-    tt: &'a mut Table,
+    tt: &'a Table,
     killers: [[Move; 2]; MAX_PLY],
     counters: [[Move; 64]; 12],
     previous: [Option<(usize, usize)>; MAX_PLY],
@@ -173,12 +179,29 @@ impl Search<'_> {
         }
     }
 
-    fn interrupted(&self) -> bool {
+    #[inline]
+    fn flush_nodes(&mut self) {
+        if let Some(shared) = self.shared_nodes {
+            let delta = self.nodes - self.reported_nodes;
+            if delta > 0 {
+                shared.fetch_add(delta, Ordering::Relaxed);
+                self.reported_nodes = self.nodes;
+            }
+        }
+    }
+
+    fn interrupted(&mut self) -> bool {
         if self.nodes & self.poll_mask != 0 {
             return false;
         }
-        if self.stop.load(Ordering::Relaxed) {
+        self.flush_nodes();
+        if self.stop.load(Ordering::Relaxed)
+            || self.extra_stop.is_some_and(|s| s.load(Ordering::Relaxed))
+        {
             return true;
+        }
+        if self.thread_id != 0 {
+            return false;
         }
         let elapsed = self.start.elapsed();
         // Allow a small extension if the root move changed. Never spend the
@@ -316,7 +339,7 @@ impl Search<'_> {
                 return Some(beta);
             }
         }
-        let hint = entry.map(|e| e.best);
+        let hint = entry.map(|e| e.best).filter(|&m| m != Move::EMPTY);
         let moves = list.as_mut_slice();
         let n = moves.len();
         if n == 0 && quiet {
@@ -331,7 +354,7 @@ impl Search<'_> {
         let mut scores = [0; 256];
         let mut scored = false;
         let mut legal = 0;
-        let mut tried = [EMPTY; 32];
+        let mut tried = [Move::EMPTY; 32];
         let mut tried_count = 0;
         let mut quiet_count = 0;
         let lmp_limit = 3 + usize::from(depth).pow(2);
@@ -514,26 +537,32 @@ impl Search<'_> {
     }
 }
 
-/// History contains the repetition keys before each game move, excluding the current position.
-pub fn search(
+#[allow(clippy::too_many_arguments)]
+fn search_worker(
     board: &mut Board,
     history: &[u64],
-    tt: &mut Table,
+    tt: &Table,
     limits: Limits,
+    thread_id: usize,
     stop: &AtomicBool,
+    extra_stop: Option<&AtomicBool>,
+    shared_nodes: Option<&AtomicU64>,
     mut report: impl FnMut(Info<'_>),
 ) -> Option<Move> {
-    tt.new_search();
     let mut ctx = Search {
         start: Instant::now(),
         limits,
         stop,
+        extra_stop,
+        shared_nodes,
+        reported_nodes: 0,
+        thread_id,
         nodes: 0,
         history,
         path: [0; MAX_PLY],
         tt,
-        killers: [[EMPTY; 2]; MAX_PLY],
-        counters: [[EMPTY; 64]; 12],
+        killers: [[Move::EMPTY; 2]; MAX_PLY],
+        counters: [[Move::EMPTY; 64]; 12],
         previous: [None; MAX_PLY],
         quiet_history: [[[0; 64]; 64]; 2],
         unstable: false,
@@ -548,17 +577,28 @@ pub fn search(
     let root = board.generate_moves();
     let mut best = first_legal(board, root.as_slice());
     let mut previous: i32 = 0;
-    'iteration: for depth in 1..=limits.depth.unwrap_or(127).clamp(1, 127) {
+    let max_depth = limits.depth.unwrap_or(127).clamp(1, 127);
+    let base_radius = 24 + (thread_id % 3) as i32 * 10;
+    'iteration: for depth in 1..=max_depth {
+        if thread_id > 0
+            && depth >= 2
+            && depth < max_depth
+            && (usize::from(depth) + thread_id).is_multiple_of(2 + (thread_id & 1))
+        {
+            continue;
+        }
         let started = ctx.start.elapsed();
         let mut line = Line::NEW;
         ctx.root_depth = depth;
         let mut radius = if depth >= 5 && previous.abs() < MATE_SCORE - MAX_PLY as i32 {
-            24
+            base_radius
         } else {
             2 * INF
         };
         let score = loop {
-            if stop.load(Ordering::Relaxed) || limits.hard.is_some_and(|t| ctx.start.elapsed() >= t)
+            if stop.load(Ordering::Relaxed)
+                || extra_stop.is_some_and(|s| s.load(Ordering::Relaxed))
+                || (thread_id == 0 && limits.hard.is_some_and(|t| ctx.start.elapsed() >= t))
             {
                 break 'iteration;
             }
@@ -582,35 +622,117 @@ pub fn search(
             ctx.unstable = move_changed || score_dropped;
             best = Some(line.moves[0]);
         }
-        let elapsed = ctx.start.elapsed();
-        report(Info {
-            depth,
-            score,
-            nodes: ctx.nodes,
-            hashfull: ctx.tt.hashfull(),
-            elapsed,
-            pv: &line.moves[..line.len],
-        });
-        if line.len == 0 || score.abs() >= MATE_SCORE - depth as i32 {
-            break;
-        }
-        if let Some(soft) = limits.soft {
-            if limits.game_clock {
-                let budget = if ctx.unstable {
-                    let extended = soft.saturating_mul(5) / 4;
-                    limits.hard.map_or(extended, |h| extended.min(h))
-                } else {
-                    soft * 3 / 4
-                };
-                if elapsed >= budget || elapsed + (elapsed - started) * 3 >= budget {
-                    break;
-                }
-            } else if elapsed >= soft {
+        if thread_id == 0 {
+            ctx.flush_nodes();
+            let elapsed = ctx.start.elapsed();
+            let nodes = shared_nodes
+                .map(|n| n.load(Ordering::Relaxed))
+                .unwrap_or(ctx.nodes);
+            report(Info {
+                depth,
+                score,
+                nodes,
+                hashfull: ctx.tt.hashfull(),
+                elapsed,
+                pv: &line.moves[..line.len],
+            });
+            if line.len == 0 || score.abs() >= MATE_SCORE - depth as i32 {
                 break;
             }
+            if let Some(soft) = limits.soft {
+                if limits.game_clock {
+                    let budget = if ctx.unstable {
+                        let extended = soft.saturating_mul(5) / 4;
+                        limits.hard.map_or(extended, |h| extended.min(h))
+                    } else {
+                        soft * 3 / 4
+                    };
+                    if elapsed >= budget || elapsed + (elapsed - started) * 3 >= budget {
+                        break;
+                    }
+                } else if elapsed >= soft {
+                    break;
+                }
+            }
+        } else if line.len == 0 || score.abs() >= MATE_SCORE - depth as i32 {
+            break;
         }
     }
+    ctx.flush_nodes();
     best
+}
+
+/// History contains the repetition keys before each game move, excluding the current position.
+pub fn search(
+    board: &mut Board,
+    history: &[u64],
+    tt: &Table,
+    limits: Limits,
+    stop: &AtomicBool,
+    report: impl FnMut(Info<'_>),
+) -> Option<Move> {
+    tt.new_search();
+    search_worker(board, history, tt, limits, 0, stop, None, None, report)
+}
+
+/// Lazy SMP search sharing a lockless transposition table across worker threads.
+pub fn search_smp(
+    board: &mut Board,
+    history: &[u64],
+    tt: &Table,
+    limits: Limits,
+    threads: usize,
+    stop: &AtomicBool,
+    report: impl FnMut(Info<'_>),
+) -> Option<Move> {
+    let threads = threads.clamp(1, MAX_THREADS);
+    tt.new_search();
+    if threads == 1 {
+        return search_worker(board, history, tt, limits, 0, stop, None, None, report);
+    }
+    let helpers_stop = AtomicBool::new(false);
+    let total_nodes = AtomicU64::new(0);
+    let helper_limits = Limits {
+        depth: limits.depth,
+        ..Limits::default()
+    };
+    let root_board = board.clone();
+    thread::scope(|scope| {
+        for tid in 1..threads {
+            let mut helper_board = root_board.clone();
+            let h_stop = &helpers_stop;
+            let nodes = &total_nodes;
+            thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn_scoped(scope, move || {
+                    search_worker(
+                        &mut helper_board,
+                        history,
+                        tt,
+                        helper_limits,
+                        tid,
+                        stop,
+                        Some(h_stop),
+                        Some(nodes),
+                        |_| {},
+                    );
+                })
+                .expect("cannot start helper search thread");
+        }
+        let best = search_worker(
+            board,
+            history,
+            tt,
+            limits,
+            0,
+            stop,
+            None,
+            Some(&total_nodes),
+            report,
+        );
+        helpers_stop.store(true, Ordering::Relaxed);
+        best
+    })
 }
 
 #[cfg(test)]
@@ -637,12 +759,12 @@ mod tests {
     #[test]
     fn clock_draw_is_not_cached() {
         let mut b = Board::from_fen("7k/8/8/8/8/8/3Q4/4K3 w - - 99 50").unwrap();
-        let mut tt = Table::new(1);
+        let tt = Table::new(1);
         let limits = Limits {
             depth: Some(2),
             ..Limits::default()
         };
-        search(&mut b, &[], &mut tt, limits, &AtomicBool::new(false), |i| {
+        search(&mut b, &[], &tt, limits, &AtomicBool::new(false), |i| {
             assert_eq!(i.score, 0)
         });
         assert!(tt.probe(b.hash()).is_none());
@@ -665,8 +787,8 @@ mod tests {
         let original = b.clone();
         let stop = AtomicBool::new(false);
         let mut completed = None;
-        let mut tt = Table::new(1);
-        let best = search(&mut b, &[], &mut tt, Limits::default(), &stop, |info| {
+        let tt = Table::new(1);
+        let best = search(&mut b, &[], &tt, Limits::default(), &stop, |info| {
             completed = info.pv.first().copied();
             if info.depth >= 4 {
                 stop.store(true, Ordering::Relaxed);
@@ -682,21 +804,43 @@ mod tests {
     fn avoids_v102_qc7_blunder() {
         let mut b =
             Board::from_fen("r3k2r/1p1b3p/2q3p1/p2Pp2B/4p3/4B3/3N1PPP/n2QR1K1 b - - 0 21").unwrap();
-        let mut tt = Table::new(4);
+        let tt = Table::new(4);
         let limits = Limits {
             depth: Some(10),
             ..Limits::default()
         };
-        let best = search(
-            &mut b,
-            &[],
-            &mut tt,
-            limits,
-            &AtomicBool::new(false),
-            |_| {},
-        );
+        let best = search(&mut b, &[], &tt, limits, &AtomicBool::new(false), |_| {});
         let mv = best.expect("expected legal bestmove").to_string();
         assert_ne!(mv, "c6c7", "regressed into v1.0.2 Qc7 blunder");
         assert_ne!(mv, "a5a4", "returned fallback first legal move");
+    }
+
+    #[test]
+    fn tt_collision_illegal_move_is_ignored() {
+        let mut b = Board::from_fen(crate::board::START_FEN).unwrap();
+        let tt = Table::new(1);
+        let illegal = Move::from_raw(0xFFFF);
+        tt.store(b.hash(), illegal, 0, 1, Bound::LowerBound, 0);
+        let limits = Limits {
+            depth: Some(3),
+            ..Limits::default()
+        };
+        let best = search(&mut b, &[], &tt, limits, &AtomicBool::new(false), |_| {}).unwrap();
+        assert!(b.make_move(best).is_some());
+    }
+
+    #[test]
+    fn smp_search_returns_legal_move_and_preserves_board() {
+        let mut b = Board::from_fen(crate::board::START_FEN).unwrap();
+        let original = b.clone();
+        let tt = Table::new(4);
+        let limits = Limits {
+            depth: Some(5),
+            ..Limits::default()
+        };
+        let best = search_smp(&mut b, &[], &tt, limits, 4, &AtomicBool::new(false), |_| {})
+            .expect("expected legal bestmove");
+        assert_eq!(b, original);
+        assert!(b.make_move(best).is_some());
     }
 }

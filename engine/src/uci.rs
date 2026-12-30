@@ -1,14 +1,14 @@
 use crate::{
     board::{Board, START_FEN},
     book::Book,
-    search::{self, Info, Limits, MATE_SCORE, MAX_PLY},
+    search::{self, DEFAULT_THREADS, Info, Limits, MATE_SCORE, MAX_PLY, MAX_THREADS},
     tt::{DEFAULT_MB, MAX_MB, Table},
     types::{Color, Kind},
 };
 use std::{
     io::{self, BufRead, Write},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -109,24 +109,30 @@ fn info(i: Info<'_>) {
     let _ = out.flush();
 }
 
-fn set_option(args: &[&str], tt: &mut Table) {
-    if let ["name", name, "value", value] = args
-        && name.eq_ignore_ascii_case("Hash")
-        && let Ok(mb) = value.parse::<usize>()
-        && (1..=MAX_MB).contains(&mb)
-        && mb != tt.megabytes()
-    {
-        *tt = Table::new(mb);
+fn set_option(args: &[&str], tt: &mut Arc<Table>, threads: &mut usize) {
+    if let ["name", name, "value", value] = args {
+        if name.eq_ignore_ascii_case("Hash")
+            && let Ok(mb) = value.parse::<usize>()
+            && (1..=MAX_MB).contains(&mb)
+            && mb != tt.megabytes()
+        {
+            *tt = Arc::new(Table::new(mb));
+        } else if name.eq_ignore_ascii_case("Threads")
+            && let Ok(n) = value.parse::<usize>()
+            && (1..=MAX_THREADS).contains(&n)
+        {
+            *threads = n;
+        }
     }
 }
 
 struct Worker {
     stop: Arc<AtomicBool>,
-    handle: JoinHandle<()>,
+    handle: Option<JoinHandle<()>>,
     infinite: bool,
 }
 impl Worker {
-    fn spawn(mut pos: Position, args: &[&str], table: Arc<Mutex<Table>>) -> Self {
+    fn spawn(mut pos: Position, args: &[&str], table: Arc<Table>, threads: usize) -> Self {
         let limits = limits(args, pos.board.side_to_move());
         let infinite =
             args.contains(&"infinite") || (limits.depth.is_none() && limits.hard.is_none());
@@ -135,11 +141,12 @@ impl Worker {
         let handle = thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                let best = search::search(
+                let best = search::search_smp(
                     &mut pos.board,
                     &pos.history,
-                    &mut table.lock().unwrap(),
+                    &table,
                     limits,
+                    threads,
                     &flag,
                     info,
                 );
@@ -154,17 +161,29 @@ impl Worker {
             .expect("cannot start search thread");
         Self {
             stop,
-            handle,
+            handle: Some(handle),
             infinite,
         }
     }
 
-    fn finish(self, cancel: bool) {
-        if cancel || self.infinite {
-            self.stop.store(true, Ordering::Relaxed);
-            self.handle.thread().unpark();
+    fn finish(mut self, cancel: bool) {
+        if let Some(handle) = self.handle.take() {
+            if cancel || self.infinite {
+                self.stop.store(true, Ordering::Relaxed);
+                handle.thread().unpark();
+            }
+            handle.join().expect("search thread failed");
         }
-        self.handle.join().expect("search thread failed");
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            self.stop.store(true, Ordering::Relaxed);
+            handle.thread().unpark();
+            let _ = handle.join();
+        }
     }
 }
 
@@ -172,8 +191,9 @@ pub fn run() {
     let mut own_book = true;
     let mut book_depth = 40u32;
     let mut min_weight = 1u16;
+    let mut threads = DEFAULT_THREADS;
     let mut book = Book::discover();
-    let table = Arc::new(Mutex::new(Table::new(DEFAULT_MB)));
+    let mut table = Arc::new(Table::new(DEFAULT_MB));
     let mut pos = Position::start();
     let mut worker: Option<Worker> = None;
     for line in io::stdin().lock().lines().map_while(Result::ok) {
@@ -190,13 +210,13 @@ pub fn run() {
         }
         match cmd {
             "uci" => println!(
-                "id name ChessEngineFaker {}\nid author Volpisiek\noption name Hash type spin default {DEFAULT_MB} min 1 max {MAX_MB}\noption name OwnBook type check default true\noption name BookPath type string default <empty>\noption name BookDepth type spin default 40 min 0 max 1024\noption name BookMinWeight type spin default 1 min 1 max 65535\nuciok",
+                "id name ChessEngineFaker {}\nid author Volpisiek\noption name Hash type spin default {DEFAULT_MB} min 1 max {MAX_MB}\noption name Threads type spin default {DEFAULT_THREADS} min 1 max {MAX_THREADS}\noption name OwnBook type check default true\noption name BookPath type string default <empty>\noption name BookDepth type spin default 40 min 0 max 1024\noption name BookMinWeight type spin default 1 min 1 max 65535\nuciok",
                 env!("CARGO_PKG_VERSION")
             ),
             "isready" => println!("readyok"),
             "ucinewgame" => {
                 pos = Position::start();
-                table.lock().unwrap().clear();
+                table.clear();
             }
             "setoption" => match args {
                 ["name", name, "value", value] if name.eq_ignore_ascii_case("OwnBook") => {
@@ -222,7 +242,7 @@ pub fn run() {
                         Book::load(path).ok()
                     };
                 }
-                _ => set_option(args, &mut table.lock().unwrap()),
+                _ => set_option(args, &mut table, &mut threads),
             },
             "position" => {
                 if let Some(next) = Position::parse(args) {
@@ -243,7 +263,7 @@ pub fn run() {
                 {
                     println!("info depth 0 score cp 0 string book\nbestmove {m}");
                 } else {
-                    worker = Some(Worker::spawn(pos.clone(), args, table.clone()));
+                    worker = Some(Worker::spawn(pos.clone(), args, table.clone(), threads));
                 }
             }
             "quit" => break,
@@ -272,7 +292,7 @@ mod tests {
         let best = search::search(
             &mut pos.board,
             &pos.history,
-            &mut Table::new(1),
+            &Table::new(1),
             Limits {
                 depth: Some(depth),
                 ..Limits::default()
@@ -356,12 +376,23 @@ mod tests {
     }
 
     #[test]
-    fn resize_hash() {
-        let mut table = Table::new(1);
-        set_option(&["name", "Hash", "value", "3"], &mut table);
+    fn resize_hash_and_threads() {
+        let mut table = Arc::new(Table::new(1));
+        let mut threads = DEFAULT_THREADS;
+        set_option(&["name", "Hash", "value", "3"], &mut table, &mut threads);
         assert_eq!(table.megabytes(), 3);
-        set_option(&["name", "Hash", "value", "0"], &mut table);
+        set_option(&["name", "Hash", "value", "0"], &mut table, &mut threads);
         assert_eq!(table.megabytes(), 3);
+        set_option(&["name", "Threads", "value", "4"], &mut table, &mut threads);
+        assert_eq!(threads, 4);
+        set_option(&["name", "Threads", "value", "0"], &mut table, &mut threads);
+        assert_eq!(threads, 4);
+        set_option(
+            &["name", "Threads", "value", "99"],
+            &mut table,
+            &mut threads,
+        );
+        assert_eq!(threads, 4);
     }
 
     #[test]

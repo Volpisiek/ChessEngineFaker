@@ -117,3 +117,19 @@ fn report_pv_and_bestmove() {
     let out = session("position fen k7/1Q6/2K5/8/8/8/8/8 b - - 0 1\ngo depth 1\n");
     assert_eq!(out.lines().last(), Some("bestmove 0000"));
 }
+
+#[test]
+fn threads_option_and_fast_stop_quit() {
+    let out = session(
+        "uci\nsetoption name OwnBook value false\nsetoption name Threads value 1\nposition startpos\ngo depth 4\nsetoption name Threads value 2\nposition startpos\ngo depth 4\nsetoption name Threads value 4\nposition startpos\ngo depth 4\nquit\n",
+    );
+    assert!(out.contains("option name Threads type spin default 1 min 1 max 64"));
+    assert_eq!(out.matches("bestmove ").count(), 3);
+    assert!(!out.contains("bestmove 0000"));
+
+    let out = session(
+        "setoption name OwnBook value false\nsetoption name Threads value 4\nposition startpos\ngo infinite\nstop\ngo movetime 5000\nquit\n",
+    );
+    assert_eq!(out.matches("bestmove ").count(), 2);
+    assert!(!out.contains("bestmove 0000"));
+}
